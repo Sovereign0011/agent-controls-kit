@@ -1,19 +1,41 @@
-"""Agent Controls Kit v0.2.0: dependency-free reference controls for AI
-agents that move money. Hardened Dec 19, 2026 from ChatGPT + Claude
-collaboration review: signed identity-bound approvals, append-only audit
-with anchored head, idempotency reserved at proposal, concurrency lock,
-Decimal money, external reconciliation, kill switch covering pending,
-purpose bound to exact payee+amount, adversarial tests.
+"""Agent Controls Kit v0.2.1: dependency-free reference controls for AI
+agents that move money.
+
+Hardened through two independent AI collaboration review passes
+(ChatGPT + Claude, Dec 2026). v0.2.1 adds: recovery correctness
+(pending reservations, kill state, and audit history survive restart),
+execution-state separation (authorization is not execution), approval
+provenance binding (agent + unique request id + scope + transaction
+fingerprint, one-time consumption, approver registry), an asymmetric
+Ed25519 approval option beside HMAC with key rotation/revocation,
+below-threshold exposure controls (cumulative-per-payee cap, velocity
+limit, payee allowlist, first-time-payee escalation), durable integrity
+(external anchor enforced in verify/reconcile, log written before state
+advances), fuller reconciliation, and cross-process file-locked storage.
 
 Moves no money. Decides and records.
 """
 from __future__ import annotations
-import hashlib, hmac, json, os, threading, time
+import fcntl, hashlib, hmac, json, os, threading, time, uuid
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 
 GENESIS_HASH = "0" * 64
 CENT = Decimal("0.01")
+ACTIVE_STATES = ("authorized", "submitted", "accepted", "settled",
+                 "unknown_needs_reconciliation")
+EXECUTION_STATES = ("authorized", "submitted", "accepted", "settled",
+                    "reversed", "failed", "unknown_needs_reconciliation")
+# Legal forward transitions. Terminal: settled (may reverse), reversed, failed.
+TRANSITIONS = {
+    "authorized": {"submitted", "failed", "unknown_needs_reconciliation"},
+    "submitted": {"accepted", "failed", "unknown_needs_reconciliation"},
+    "accepted": {"settled", "failed", "unknown_needs_reconciliation"},
+    "settled": {"reversed"},
+    "unknown_needs_reconciliation": {"submitted", "accepted", "settled",
+                                     "reversed", "failed"},
+    "reversed": set(), "failed": set(),
+}
 
 def to_money(value) -> Decimal:
     if isinstance(value, bool): raise InvalidOperation("bool is not money")
@@ -30,39 +52,178 @@ def _hash_entry(prev, entry):
     payload = prev + json.dumps(entry, sort_keys=True, separators=(",", ":"), default=str)
     return hashlib.sha256(payload.encode()).hexdigest()
 
+def transaction_fingerprint(*, agent_id, request_id, amount, payee, purpose, scope="spend"):
+    body = {"agent_id": agent_id, "request_id": request_id, "amount": str(to_money(amount)),
+            "payee": payee, "purpose": purpose, "scope": scope}
+    return hashlib.sha256(json.dumps(body, sort_keys=True,
+                                     separators=(",", ":")).encode()).hexdigest()
+
+# --- Ed25519 (RFC 8032), pure Python, dependency-free -----------------------
+# Approver holds the private seed; the wrapper holds only the public key,
+# so the verifier cannot forge. Slow (pure Python) but correct; production
+# deployments should use a vetted library or HSM/KMS custody.
+_ED_Q = 2**255 - 19
+_ED_L = 2**252 + 27742317777372353535851937790883648493
+_ED_D = (-121665 * pow(121666, _ED_Q - 2, _ED_Q)) % _ED_Q
+_ED_I = pow(2, (_ED_Q - 1) // 4, _ED_Q)
+def _ed_xrecover(y):
+    xx = (y*y - 1) * pow(_ED_D*y*y + 1, _ED_Q - 2, _ED_Q)
+    x = pow(xx, (_ED_Q + 3) // 8, _ED_Q)
+    if (x*x - xx) % _ED_Q != 0: x = (x * _ED_I) % _ED_Q
+    if x % 2 != 0: x = _ED_Q - x
+    return x
+_ED_BY = (4 * pow(5, _ED_Q - 2, _ED_Q)) % _ED_Q
+_ED_B = (_ed_xrecover(_ED_BY), _ED_BY)
+def _ed_add(P, Q):
+    x1, y1 = P; x2, y2 = Q
+    t = _ED_D * x1 * x2 * y1 * y2 % _ED_Q
+    return ((x1*y2 + x2*y1) * pow(1 + t, _ED_Q - 2, _ED_Q) % _ED_Q,
+            (y1*y2 + x1*x2) * pow(1 - t, _ED_Q - 2, _ED_Q) % _ED_Q)
+def _ed_mul(P, e):
+    Q = (0, 1)
+    while e > 0:
+        if e & 1: Q = _ed_add(Q, P)
+        P = _ed_add(P, P); e >>= 1
+    return Q
+def _ed_encode_point(P):
+    x, y = P
+    bits = [(y >> i) & 1 for i in range(255)] + [x & 1]
+    return bytes(sum(bits[i*8+j] << j for j in range(8)) for i in range(32))
+def _ed_decode_point(s):
+    if len(s) != 32: raise ValueError("bad point length")
+    y = int.from_bytes(s, "little") & ((1 << 255) - 1)
+    sign = (s[31] >> 7) & 1
+    if y >= _ED_Q: raise ValueError("point out of range")
+    x = _ed_xrecover(y)
+    if x & 1 != sign: x = _ED_Q - x
+    return (x, y)
+def _ed_hint(m): return int.from_bytes(hashlib.sha512(m).digest(), "little")
+def ed25519_public_key(seed: bytes) -> bytes:
+    h = hashlib.sha512(seed).digest()
+    a = int.from_bytes(h[:32], "little"); a &= (1 << 254) - 8; a |= (1 << 254)
+    return _ed_encode_point(_ed_mul(_ED_B, a))
+def ed25519_sign(seed: bytes, msg: bytes) -> bytes:
+    h = hashlib.sha512(seed).digest()
+    a = int.from_bytes(h[:32], "little"); a &= (1 << 254) - 8; a |= (1 << 254)
+    pk = _ed_encode_point(_ed_mul(_ED_B, a))
+    r = _ed_hint(h[32:] + msg) % _ED_L
+    R = _ed_encode_point(_ed_mul(_ED_B, r))
+    S = (r + _ed_hint(R + pk + msg) * a) % _ED_L
+    return R + S.to_bytes(32, "little")
+def ed25519_verify(public_key: bytes, msg: bytes, sig: bytes) -> bool:
+    try:
+        if len(sig) != 64 or len(public_key) != 32: return False
+        R = _ed_decode_point(sig[:32]); A = _ed_decode_point(public_key)
+        S = int.from_bytes(sig[32:], "little")
+        if S >= _ED_L: return False
+        h = _ed_hint(sig[:32] + public_key + msg) % _ED_L
+        return _ed_mul(_ED_B, S) == _ed_add(R, _ed_mul(A, h))
+    except Exception:
+        return False
+
 @dataclass
 class Approval:
     approver_id: str; role: str; amount: str; payee: str; purpose: str
     issued_at: float; expires_at: float; signature: str = ""
+    agent_id: str = ""; request_id: str = ""; scope: str = "spend"
+    key_id: str = "default"; scheme: str = "hmac-sha256"; fingerprint: str = ""
     def body(self): return {k: getattr(self, k) for k in
-        ("approver_id","role","amount","payee","purpose","issued_at","expires_at")}
+        ("approver_id","role","amount","payee","purpose","issued_at","expires_at",
+         "agent_id","request_id","scope","key_id","scheme","fingerprint")}
+    def _msg(self): return json.dumps(self.body(), sort_keys=True,
+                                      separators=(",", ":")).encode()
     def sign(self, key: bytes):
-        msg = json.dumps(self.body(), sort_keys=True, separators=(",",":")).encode()
-        self.signature = hmac.new(key, msg, hashlib.sha256).hexdigest(); return self
-    def valid(self, key, *, amount, payee, purpose, now):
+        self.signature = hmac.new(key, self._msg(), hashlib.sha256).hexdigest(); return self
+    def sign_ed25519(self, seed: bytes):
+        self.scheme = "ed25519"
+        self.signature = ed25519_sign(seed, self._msg()).hex(); return self
+    def valid(self, key, *, amount, payee, purpose, now, agent_id="",
+              request_id="", public_key=None):
+        if self.issued_at > now + 300: return False, "approval issued in the future"
+        if self.expires_at <= self.issued_at: return False, "approval expiry not after issue"
         if now > self.expires_at: return False, "approval expired"
         if Decimal(self.amount) != amount or self.payee != payee or self.purpose != purpose:
             return False, "approval does not bind this exact payee+amount+purpose"
-        msg = json.dumps(self.body(), sort_keys=True, separators=(",",":")).encode()
-        expect = hmac.new(key, msg, hashlib.sha256).hexdigest()
+        if agent_id and self.agent_id != agent_id:
+            return False, "approval does not bind this agent"
+        if request_id and self.request_id != request_id:
+            return False, "approval does not bind this unique request id"
+        expect_fp = transaction_fingerprint(agent_id=self.agent_id,
+            request_id=self.request_id, amount=amount, payee=payee,
+            purpose=purpose, scope=self.scope)
+        if self.fingerprint != expect_fp:
+            return False, "approval transaction fingerprint mismatch"
+        if self.scheme == "ed25519":
+            if not public_key: return False, "no approver public key registered"
+            try: sig = bytes.fromhex(self.signature)
+            except ValueError: return False, "approval signature invalid (forged or manufactured)"
+            if not ed25519_verify(public_key, self._msg(), sig):
+                return False, "approval signature invalid (forged or manufactured)"
+            return True, "ok"
+        if not key: return False, "no operator approval key configured"
+        expect = hmac.new(key, self._msg(), hashlib.sha256).hexdigest()
         if not hmac.compare_digest(expect, self.signature):
             return False, "approval signature invalid (forged or manufactured)"
         return True, "ok"
 
-def issue_approval(key: bytes, *, approver_id, role, amount, payee, purpose,
-                   ttl_seconds=900, now=None) -> Approval:
+def _new_approval(*, approver_id, role, amount, payee, purpose, agent_id,
+                  request_id, scope, key_id, ttl_seconds, now):
     now = time.time() if now is None else now
-    return Approval(approver_id, role, str(to_money(amount)), payee, purpose,
-                    now, now + ttl_seconds).sign(key)
+    amount = str(to_money(amount))
+    return Approval(approver_id, role, amount, payee, purpose, now,
+                    now + ttl_seconds, agent_id=agent_id,
+                    request_id=request_id or uuid.uuid4().hex, scope=scope,
+                    key_id=key_id,
+                    fingerprint=transaction_fingerprint(
+                        agent_id=agent_id, request_id=request_id or "",
+                        amount=amount, payee=payee, purpose=purpose, scope=scope))
+
+def issue_approval(key: bytes, *, approver_id, role, amount, payee, purpose,
+                   agent_id="", request_id=None, scope="spend", key_id="default",
+                   ttl_seconds=900, now=None) -> Approval:
+    a = _new_approval(approver_id=approver_id, role=role, amount=amount,
+        payee=payee, purpose=purpose, agent_id=agent_id,
+        request_id=request_id, scope=scope, key_id=key_id,
+        ttl_seconds=ttl_seconds, now=now)
+    if not request_id:  # fingerprint must cover the generated nonce
+        a.fingerprint = transaction_fingerprint(agent_id=agent_id,
+            request_id=a.request_id, amount=a.amount, payee=payee,
+            purpose=purpose, scope=scope)
+    return a.sign(key)
+
+def issue_approval_ed25519(seed: bytes, *, approver_id, role, amount, payee,
+                           purpose, agent_id="", request_id=None, scope="spend",
+                           key_id="default", ttl_seconds=900, now=None) -> Approval:
+    a = _new_approval(approver_id=approver_id, role=role, amount=amount,
+        payee=payee, purpose=purpose, agent_id=agent_id,
+        request_id=request_id, scope=scope, key_id=key_id,
+        ttl_seconds=ttl_seconds, now=now)
+    if not request_id:
+        a.fingerprint = transaction_fingerprint(agent_id=agent_id,
+            request_id=a.request_id, amount=a.amount, payee=payee,
+            purpose=purpose, scope=scope)
+    return a.sign_ed25519(seed)
 
 class AuditLog:
     """Append-only: entries exposed as read-only tuple of copies, no
-    mutation API. Anchor the head hash externally to prove no truncation."""
-    def __init__(self): self._entries = []; self._lock = threading.Lock()
+    mutation API. Anchor the head hash externally (write_anchor on a
+    schedule, verify against it) to prove no truncation."""
+    def __init__(self, entries=None):
+        self._entries = list(entries or []); self._lock = threading.Lock()
+        self._last_anchor_at = 0.0
     @property
     def entries(self): return tuple(dict(e, detail=dict(e["detail"])) for e in self._entries)
     def head_hash(self): return self._entries[-1]["hash"] if self._entries else GENESIS_HASH
     def export_anchor(self): return {"count": len(self._entries), "head_hash": self.head_hash()}
+    def write_anchor(self, path):
+        """Scheduled-helper: persist the anchor outside the log store."""
+        anchor = {**self.export_anchor(), "anchored_at": int(time.time())}
+        tmp = str(path) + ".tmp"
+        with open(tmp, "w") as f: json.dump(anchor, f)
+        os.replace(tmp, path); self._last_anchor_at = time.time(); return anchor
+    def anchor_due(self, interval_seconds=3600, now=None):
+        now = time.time() if now is None else now
+        return now - self._last_anchor_at >= interval_seconds
     def append(self, kind, detail):
         with self._lock:
             prev = self.head_hash()
@@ -85,13 +246,24 @@ class AgentAuthorization:
     expires_at: float; allowed_purposes: frozenset
     human_approval_threshold: object; collective_approval_threshold: object
     toll_rate: object = Decimal("0.015")
-    approval_key: bytes | None = None  # operator-held; or env AGENT_CONTROLS_APPROVAL_KEY
-    idempotency_store_path: str | None = None
-    spent: Decimal = Decimal("0"); toll_recorded: Decimal = Decimal("0")
-    toll_collected: Decimal = Decimal("0"); killed: bool = False
+    approval_key: bytes | None = None   # operator-held; or env AGENT_CONTROLS_APPROVAL_KEY
+    approval_keys: dict | None = None   # key_id -> bytes, for rotation
+    revoked_key_ids: frozenset = frozenset()
+    approver_public_keys: dict | None = None  # approver_id -> Ed25519 public key bytes/hex
+    approver_registry: dict | None = None     # approver_id -> iterable of roles
+    idempotency_store_path: str | None = None  # durable store (file-locked)
+    store_path: str | None = None              # alias
+    currency: str = "USD"; account_id: str = ""
+    payee_cumulative_cap: object = None        # below-threshold splitting guard
+    velocity_limit_count: int | None = None    # max authorized in window
+    velocity_window_seconds: float = 3600
+    payee_allowlist: frozenset | None = None
+    first_time_payee_escalation: bool = False   # first payee needs human approval
+    toll_recorded: Decimal = Decimal("0"); toll_collected: Decimal = Decimal("0")
+    killed: bool = False
     log: AuditLog = field(default_factory=AuditLog)
-    _keys: dict = field(default_factory=dict)      # key -> state record
-    _pending: dict = field(default_factory=dict)
+    _keys: dict = field(default_factory=dict)
+    _consumed_nonces: set = field(default_factory=set)
     _lock: threading.RLock = field(default_factory=threading.RLock)
 
     def __post_init__(self):
@@ -100,112 +272,281 @@ class AgentAuthorization:
         self.human_approval_threshold = to_money(self.human_approval_threshold)
         self.collective_approval_threshold = to_money(self.collective_approval_threshold)
         self.toll_rate = Decimal(str(self.toll_rate))
+        if self.payee_cumulative_cap is not None:
+            self.payee_cumulative_cap = to_money(self.payee_cumulative_cap)
         if self.approval_key is None and os.environ.get("AGENT_CONTROLS_APPROVAL_KEY"):
             self.approval_key = os.environ["AGENT_CONTROLS_APPROVAL_KEY"].encode()
-        if self.idempotency_store_path and os.path.exists(self.idempotency_store_path):
-            self._keys = json.load(open(self.idempotency_store_path))
-            self.spent = sum((Decimal(r["amount"]) for r in self._keys.values()
-                              if r["state"] == "executed"), Decimal("0"))
+        self.approval_keys = dict(self.approval_keys or {})
+        if self.approval_key and "default" not in self.approval_keys:
+            self.approval_keys["default"] = self.approval_key
+        self.store_path = self.store_path or self.idempotency_store_path
+        self.idempotency_store_path = self.store_path
+        if self.store_path:
+            with self._file_lock():
+                self._load_locked()
 
-    def _persist(self):
-        if self.idempotency_store_path:
-            tmp = self.idempotency_store_path + ".tmp"
-            json.dump(self._keys, open(tmp, "w")); os.replace(tmp, self.idempotency_store_path)
+    # -- durable, cross-process store ---------------------------------------
+    def _file_lock(self):
+        class _FL:
+            def __init__(s, path): s.path = path; s.f = None
+            def __enter__(s):
+                if s.path:
+                    s.f = open(s.path + ".lock", "a+")
+                    fcntl.flock(s.f, fcntl.LOCK_EX)
+                return s
+            def __exit__(s, *a):
+                if s.f: fcntl.flock(s.f, fcntl.LOCK_UN); s.f.close()
+        return _FL(self.store_path)
+
+    def _load_locked(self):
+        """Reload durable state. Caller holds the file lock."""
+        if not self.store_path or not os.path.exists(self.store_path): return
+        with open(self.store_path) as f: data = json.load(f)
+        if isinstance(data, dict) and "keys" in data:
+            self._keys = data["keys"]; self.killed = bool(data.get("killed"))
+            self._consumed_nonces = set(data.get("consumed_nonces", []))
+            self.toll_recorded = Decimal(data.get("toll_recorded", "0"))
+            self.log = AuditLog(data.get("audit", []))
+        else:  # v0.2.0 store: bare key map
+            self._keys = data
+
+    def _persist_locked(self):
+        if not self.store_path: return
+        data = {"keys": self._keys, "killed": self.killed,
+                "consumed_nonces": sorted(self._consumed_nonces),
+                "toll_recorded": str(self.toll_recorded),
+                "audit": list(self.log._entries)}
+        tmp = self.store_path + f".tmp{os.getpid()}"
+        with open(tmp, "w") as f: json.dump(data, f)
+        os.replace(tmp, self.store_path)
+
+    def _mutate(self, fn):
+        """Thread lock + file lock + reload + persist: two processes
+        sharing one store cannot overspend or lose state."""
+        with self._lock:
+            with self._file_lock():
+                self._load_locked()
+                result = fn()
+                self._persist_locked()
+                return result
+
+    # -- accounting ----------------------------------------------------------
+    @property
+    def spent(self):  # settled only: authorization is not execution
+        return sum((Decimal(r["amount"]) for r in self._keys.values()
+                    if r["state"] == "settled"), Decimal("0"))
+    @property
+    def committed(self):
+        return sum((Decimal(r["amount"]) for r in self._keys.values()
+                    if r["state"] in ACTIVE_STATES), Decimal("0"))
+    def remaining_budget(self): return self.budget_total - self.committed
 
     def kill(self, reason="operator kill switch"):
-        with self._lock:
+        def _do():
             self.killed = True
-            for k in list(self._pending):  # in-flight/queued covered
-                self._keys[k]["state"] = "killed_pending"; del self._pending[k]
-            self._persist()
+            for r in self._keys.values():
+                if r["state"] == "authorized": r["state"] = "killed_pending"
             self.log.append("kill_switch", {"agent_id": self.agent_id, "reason": reason})
+            return {"killed": True}
+        return self._mutate(_do)
 
-    def remaining_budget(self): return self.budget_total - self.spent - sum(
-        Decimal(r["amount"]) for r in self._pending.values())
+    def preview(self, *, amount, purpose, payee="", approvals=(),
+                idempotency_key="", now=None):
+        """Same rules as propose(), records and spends nothing."""
+        now = time.time() if now is None else now
+        with self._lock:
+            with self._file_lock(): self._load_locked()
+            try: amount = to_money(amount)
+            except (InvalidOperation, ValueError):
+                return {"allowed": False, "reason": "invalid amount", "preview": True}
+            reason = self._check(amount, purpose, payee, approvals, now,
+                                 idempotency_key or "preview")
+            if reason: return {"allowed": False, "reason": reason, "preview": True}
+            return {"allowed": True, "reason": "allowed", "preview": True,
+                    "toll_would_record": (amount * self.toll_rate).quantize(CENT),
+                    "remaining_budget": self.remaining_budget()}
 
     def propose(self, *, idempotency_key, amount, purpose, payee="",
-                approvals=(), execute=True, now=None, **_legacy):
-        """Legacy human_approved/collective_approved booleans no longer
-        count: approvals must be signed Approval records."""
+                approvals=(), execute=False, now=None, **_legacy):
+        """Authorize (default) or, with execute=True, also submit.
+        Authorization alone never counts as execution or settlement.
+        Legacy approval booleans never count."""
         now = time.time() if now is None else now
-        with self._lock:  # check-and-reserve is atomic: no overspend race
-            try: amount = to_money(amount)
+        def _do():
+            try: amt = to_money(amount)
             except (InvalidOperation, ValueError):
                 return self._refuse(idempotency_key, amount, purpose, payee, "invalid amount")
             if idempotency_key in self._keys:
-                return self._refuse(idempotency_key, amount, purpose, payee,
+                return self._refuse(idempotency_key, amt, purpose, payee,
                     f"duplicate submission refused (state={self._keys[idempotency_key]['state']})")
-            # reserve key at proposal time, before success
-            self._keys[idempotency_key] = {"state": "reserved", "amount": str(amount),
-                                           "payee": payee, "purpose": purpose}
-            self._persist()
-            reason = self._check(amount, purpose, payee, approvals, now)
+            self._keys[idempotency_key] = {"state": "reserved", "amount": str(amt),
+                "payee": payee, "purpose": purpose, "ts": now,
+                "currency": self.currency, "account_id": self.account_id}
+            reason = self._check(amt, purpose, payee, approvals, now, idempotency_key)
             if reason:
-                self._keys[idempotency_key]["state"] = "refused"; self._persist()
-                return self._refuse(idempotency_key, amount, purpose, payee, reason, reserved=True)
-            toll = (amount * self.toll_rate).quantize(CENT)
+                self._keys[idempotency_key]["state"] = "refused"
+                return self._refuse(idempotency_key, amt, purpose, payee, reason)
+            for a in approvals:  # one-time consumption of approval nonces
+                if isinstance(a, Approval): self._consumed_nonces.add(a.request_id)
+            toll = (amt * self.toll_rate).quantize(CENT)
+            self.toll_recorded += toll
+            self._keys[idempotency_key].update(state="authorized", toll=str(toll))
+            # log written before the state is persisted/advanced
+            self.log.append("proposal_authorized",
+                            self._detail(idempotency_key, amt, purpose, payee, "authorized", toll))
             if execute:
-                return self._execute_locked(idempotency_key, amount, purpose, payee, toll)
-            self._keys[idempotency_key]["state"] = "pending"; self._persist()
-            self._pending[idempotency_key] = self._keys[idempotency_key]
-            self.log.append("proposal_pending", self._detail(idempotency_key, amount, purpose, payee, "pending", toll))
-            return {"allowed": True, "reason": "pending execution", "toll": toll, "state": "pending"}
+                return self._transition_locked(idempotency_key, "submitted")
+            return {"allowed": True, "reason": "authorized", "toll": toll,
+                    "state": "authorized"}
+        return self._mutate(_do)
 
-    def execute(self, idempotency_key):
-        with self._lock:
-            if self.killed or idempotency_key not in self._pending:
-                state = self._keys.get(idempotency_key, {}).get("state", "unknown")
-                return {"allowed": False, "reason": f"cannot execute (state={state}, killed={self.killed})"}
-            r = self._pending.pop(idempotency_key)
-            return self._execute_locked(idempotency_key, Decimal(r["amount"]),
-                                        r["purpose"], r["payee"],
-                                        (Decimal(r["amount"])*self.toll_rate).quantize(CENT))
+    def transition(self, idempotency_key, new_state, *, provider_id=None):
+        """Advance execution state: submitted/accepted/settled/reversed/
+        failed/unknown_needs_reconciliation. Checked at execution time,
+        so a persisted kill switch blocks submission after restart."""
+        def _do():
+            r = self._keys.get(idempotency_key)
+            if not r: return {"allowed": False, "reason": "unknown idempotency key"}
+            if new_state not in EXECUTION_STATES:
+                return {"allowed": False, "reason": f"unknown state {new_state}"}
+            if self.killed and new_state in ("submitted", "accepted"):
+                return {"allowed": False, "reason": "kill switch is on (checked at execution)"}
+            if new_state not in TRANSITIONS.get(r["state"], set()):
+                return {"allowed": False,
+                        "reason": f"illegal transition {r['state']} -> {new_state}"}
+            if provider_id: r["provider_id"] = provider_id
+            return self._transition_locked(idempotency_key, new_state)
+        return self._mutate(_do)
 
-    def _execute_locked(self, key, amount, purpose, payee, toll):
-        self.spent += amount; self.toll_recorded += toll
-        self._keys[key]["state"] = "executed"; self._persist()
-        self.log.append("proposal_allowed", self._detail(key, amount, purpose, payee, "allowed", toll))
-        return {"allowed": True, "reason": "allowed", "toll": toll, "state": "executed"}
+    def execute(self, idempotency_key):  # submit an authorized proposal
+        return self.transition(idempotency_key, "submitted")
+
+    def _transition_locked(self, key, new_state):
+        r = self._keys[key]; amount = Decimal(r["amount"])
+        toll = Decimal(r.get("toll", "0"))
+        self.log.append(f"execution_{new_state}",
+                        self._detail(key, amount, r["purpose"], r["payee"], new_state, toll))
+        r["state"] = new_state; r["state_ts"] = time.time()
+        return {"allowed": True, "reason": new_state, "toll": toll, "state": new_state}
 
     def _detail(self, key, amount, purpose, payee, reason, toll):
         return {"agent_id": self.agent_id, "idempotency_key": key, "amount": str(amount),
-                "purpose": purpose, "payee": payee, "reason": reason, "toll_recorded": str(toll)}
+                "purpose": purpose, "payee": payee, "reason": reason,
+                "toll_recorded": str(toll), "currency": self.currency}
 
-    def _refuse(self, key, amount, purpose, payee, reason, reserved=False):
-        self.log.append("proposal_refused", self._detail(key, amount, purpose, payee, reason, Decimal("0")))
+    def _refuse(self, key, amount, purpose, payee, reason):
+        self.log.append("proposal_refused",
+                        self._detail(key, amount, purpose, payee, reason, Decimal("0")))
         return {"allowed": False, "reason": reason}
 
-    def _check(self, amount, purpose, payee, approvals, now):
+    def _check(self, amount, purpose, payee, approvals, now, request_id):
         if self.killed: return "kill switch is on"
         if amount <= 0: return "amount must be positive"
         if now > self.expires_at: return "authorization has expired"
         if purpose not in self.allowed_purposes: return "purpose is not allowed (purpose lock)"
         if amount > self.per_transaction_cap: return "amount exceeds per-transaction cap"
         if amount > self.remaining_budget(): return "amount exceeds remaining budget"
+        if self.payee_allowlist is not None and payee not in self.payee_allowlist:
+            return "payee is not on the allowlist"
+        if self.payee_cumulative_cap is not None:
+            prior = sum((Decimal(r["amount"]) for r in self._keys.values()
+                         if r.get("payee") == payee and r["state"] in ACTIVE_STATES),
+                        Decimal("0"))
+            if prior + amount > self.payee_cumulative_cap:
+                return "cumulative per-payee cap exceeded (splitting guard)"
+        if self.velocity_limit_count is not None:
+            recent = sum(1 for r in self._keys.values()
+                         if r["state"] in ACTIVE_STATES
+                         and now - r.get("ts", 0) <= self.velocity_window_seconds)
+            if recent >= self.velocity_limit_count:
+                return "velocity limit exceeded"
+        seen_payee = any(r.get("payee") == payee and r["state"] in ACTIVE_STATES
+                         for r in self._keys.values())
         need = []
         if amount >= self.human_approval_threshold: need.append("human")
+        elif self.first_time_payee_escalation and payee and not seen_payee:
+            need.append("human")  # first-time payee escalates at any amount
         if amount >= self.collective_approval_threshold: need.append("collective")
         for role in need:
             if not payee: return f"{role} approval requires exact payee (purpose string alone insufficient)"
-            if not self.approval_key: return "no operator approval key configured"
             match = [a for a in approvals if isinstance(a, Approval) and a.role == role]
             if not match: return f"{role} approval required at this threshold (signed record)"
-            ok, why = match[0].valid(self.approval_key, amount=amount, payee=payee,
-                                     purpose=purpose, now=now)
+            a = match[0]
+            if a.request_id in self._consumed_nonces:
+                return f"{role} approval already consumed (replay refused)"
+            if self.approver_registry is not None:
+                roles = self.approver_registry.get(a.approver_id)
+                if not roles or role not in roles:
+                    return f"{role} approver not in operator registry for this role"
+            if a.key_id in self.revoked_key_ids:
+                return f"{role} approval key revoked"
+            pub = None
+            if a.scheme == "ed25519" and self.approver_public_keys:
+                pub = self.approver_public_keys.get(a.approver_id)
+                if isinstance(pub, str): pub = bytes.fromhex(pub)
+            key = self.approval_keys.get(a.key_id)
+            ok, why = a.valid(key, amount=amount, payee=payee, purpose=purpose,
+                              now=now, agent_id=self.agent_id,
+                              request_id=request_id, public_key=pub)
             if not ok: return f"{role} {why}"
         return None
 
-    def reconcile(self, statement):
-        """statement: iterable of {idempotency_key, amount}. Named breaks,
-        zero unexplained means journal and statement agree exactly."""
-        journal = {k: Decimal(r["amount"]) for k, r in self._keys.items()
-                   if r["state"] == "executed"}
-        ext = {s["idempotency_key"]: to_money(s["amount"]) for s in statement}
-        breaks = []
-        for k in sorted(set(journal) | set(ext)):
-            if k not in ext: breaks.append({"key": k, "break": "in journal, missing on statement (provider disconnect/timing)", "amount": str(journal[k])})
-            elif k not in journal: breaks.append({"key": k, "break": "on statement, missing in journal", "amount": str(ext[k])})
-            elif journal[k] != ext[k]: breaks.append({"key": k, "break": "amount mismatch", "journal": str(journal[k]), "statement": str(ext[k])})
-        return {"matched": len(set(journal) & set(ext)) - sum(1 for b in breaks if b["break"]=="amount mismatch"),
-                "breaks": breaks, "unexplained": len(breaks),
-                "chain_valid": self.log.verify(), "anchor": self.log.export_anchor()}
+    def reconcile(self, statement, *, anchor=None, period_start=None,
+                  period_end=None, expected_count=None, expected_total=None):
+        """Fuller reconciliation. Statement rows: {idempotency_key, amount,
+        currency?, account_id?, provider_id?, state?, fee?,
+        settled_amount?}. Named breaks; zero unexplained = exact agreement.
+        An external anchor, when provided, is enforced."""
+        with self._lock:
+            with self._file_lock(): self._load_locked()
+            journal = {k: r for k, r in self._keys.items()
+                       if r["state"] in ACTIVE_STATES + ("reversed",)}
+            breaks, seen, matched = [], {}, 0
+            total = Decimal("0")
+            for s in statement:
+                k = s["idempotency_key"]; amt = to_money(s["amount"]); total += amt
+                if k in seen:
+                    breaks.append({"key": k, "break": "duplicate statement row",
+                                   "amount": str(amt)}); continue
+                seen[k] = s
+                if k not in journal:
+                    breaks.append({"key": k, "break": "on statement, missing in journal",
+                                   "amount": str(amt)}); continue
+                r = journal[k]; ok = True
+                if Decimal(r["amount"]) != amt:
+                    breaks.append({"key": k, "break": "amount mismatch",
+                        "journal": r["amount"], "statement": str(amt)}); ok = False
+                if s.get("currency") and s["currency"] != r.get("currency", self.currency):
+                    breaks.append({"key": k, "break": "currency mismatch",
+                        "journal": r.get("currency"), "statement": s["currency"]}); ok = False
+                if s.get("account_id") and r.get("account_id") and s["account_id"] != r["account_id"]:
+                    breaks.append({"key": k, "break": "account mismatch"}); ok = False
+                if s.get("state") and s["state"] != r["state"]:
+                    breaks.append({"key": k, "break": "settlement state mismatch",
+                        "journal": r["state"], "statement": s["state"]}); ok = False
+                if s.get("settled_amount") is not None and \
+                        to_money(s["settled_amount"]) != amt:
+                    breaks.append({"key": k, "break": "partial settlement",
+                        "amount": str(amt), "settled": str(s["settled_amount"])}); ok = False
+                if s.get("fee") is not None and r.get("fee") is not None and \
+                        to_money(s["fee"]) != to_money(r["fee"]):
+                    breaks.append({"key": k, "break": "fee mismatch"}); ok = False
+                if ok: matched += 1
+            for k, r in sorted(journal.items()):
+                if period_start is not None and r.get("ts", 0) < period_start: continue
+                if period_end is not None and r.get("ts", 0) > period_end: continue
+                if k not in seen:
+                    breaks.append({"key": k, "amount": r["amount"],
+                        "break": "in journal, missing on statement (provider disconnect/timing)"})
+            if expected_count is not None and len(seen) != expected_count:
+                breaks.append({"key": "*", "break": "completeness: statement count mismatch",
+                               "expected": expected_count, "seen": len(seen)})
+            if expected_total is not None and total != to_money(expected_total):
+                breaks.append({"key": "*", "break": "completeness: statement total mismatch",
+                               "expected": str(expected_total), "seen": str(total)})
+            chain_valid = self.log.verify(anchor)
+            if anchor and not chain_valid:
+                breaks.append({"key": "*", "break": "audit anchor mismatch (truncation/tamper)"})
+            return {"matched": matched, "breaks": breaks,
+                    "unexplained": len(breaks), "chain_valid": chain_valid,
+                    "anchor": self.log.export_anchor()}

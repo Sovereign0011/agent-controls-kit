@@ -1,7 +1,8 @@
-"""Tests v0.2.0 incl adversarial. python3 test_agent_controls.py"""
-import os, tempfile, threading, time
+"""Tests v0.2.1 incl adversarial. python3 test_agent_controls.py"""
+import multiprocessing as mp, os, tempfile, threading, time
 from decimal import Decimal
-from agent_controls import AgentAuthorization, Approval, issue_approval
+from agent_controls import (AgentAuthorization, Approval, issue_approval,
+    issue_approval_ed25519, ed25519_public_key)
 
 KEY = b"operator-test-key-not-a-secret"
 def make_auth(**o):
@@ -12,99 +13,204 @@ def make_auth(**o):
     base.update(o); return AgentAuthorization(**base)
 def check(name, cond):
     print(("PASS " if cond else "FAIL ")+name); assert cond, name
-def appr(role, amount, payee, purpose, key=KEY, approver="mai"):
-    return issue_approval(key, approver_id=approver, role=role, amount=amount, payee=payee, purpose=purpose)
+def appr(role, amount, payee, purpose, req, key=KEY, approver="mai", **kw):
+    return issue_approval(key, approver_id=approver, role=role, amount=amount,
+        payee=payee, purpose=purpose, agent_id="agent-demo-1", request_id=req, **kw)
+def settle(auth, key):
+    for s in ("submitted","accepted","settled"):
+        assert auth.transition(key, s)["allowed"], (key, s)
+
+def _proc_spend(path, i, q):
+    a = make_auth(budget_total="1000", per_transaction_cap="1000",
+                  human_approval_threshold="10000", store_path=path)
+    q.put(a.propose(idempotency_key=f"p{i}", amount="200",
+                    purpose="operations", payee="x")["allowed"])
 
 def main():
     auth = make_auth()
     d = auth.propose(idempotency_key="k1", amount="500", purpose="housing", payee="landlord")
-    check("small spend allowed", d["allowed"])
+    check("small spend authorized", d["allowed"] and d["state"] == "authorized")
+    check("authorization is not execution (spent=0)", auth.spent == 0)
     check("toll recorded 1.5% Decimal", d["toll"] == Decimal("7.50") and auth.toll_collected == 0)
-    check("budget drawn", auth.remaining_budget() == Decimal("9500.00"))
-    d = auth.propose(idempotency_key="k1", amount="500", purpose="housing", payee="landlord")
-    check("duplicate refused", not d["allowed"] and "duplicate" in d["reason"])
+    check("budget committed", auth.remaining_budget() == Decimal("9500.00"))
+    settle(auth, "k1")
+    check("settled counts as spent", auth.spent == Decimal("500.00"))
+    check("illegal transition refused", not auth.transition("k1", "submitted")["allowed"])
+    check("duplicate refused", not auth.propose(idempotency_key="k1", amount="500",
+          purpose="housing", payee="landlord")["allowed"])
     check("purpose lock", not auth.propose(idempotency_key="k2", amount="100", purpose="gambling", payee="x")["allowed"])
     check("cap refuses", not auth.propose(idempotency_key="k3", amount="2600", purpose="vehicle", payee="dealer",
-          approvals=[appr("human","2600","dealer","vehicle")])["allowed"])
-    # signed approvals: boolean no longer counts
-    d = auth.propose(idempotency_key="k4", amount="1500", purpose="vehicle", payee="dealer", human_approved=True)
-    check("boolean approval does not count", not d["allowed"])
-    d = auth.propose(idempotency_key="k5", amount="1500", purpose="vehicle", payee="dealer",
-                     approvals=[appr("human","1500","dealer","vehicle")])
-    check("signed human approval allows", d["allowed"])
-    # adversarial: forged approval (wrong key / manufactured)
-    d = auth.propose(idempotency_key="a1", amount="1500", purpose="vehicle", payee="dealer",
-                     approvals=[appr("human","1500","dealer","vehicle", key=b"attacker")])
-    check("forged approval refused", not d["allowed"] and "signature" in d["reason"])
-    # recipient change after approval
-    d = auth.propose(idempotency_key="a2", amount="1500", purpose="vehicle", payee="attacker",
-                     approvals=[appr("human","1500","dealer","vehicle")])
-    check("recipient change invalidates approval", not d["allowed"] and "bind" in d["reason"])
-    # prompt-injection purpose: valid purpose string, wrong payee binding
-    d = auth.propose(idempotency_key="a3", amount="1500", purpose="housing", payee="attacker",
-                     approvals=[appr("human","1500","landlord","housing")])
-    check("prompt-injection purpose refused", not d["allowed"])
+          approvals=[appr("human","2600","dealer","vehicle","k3")])["allowed"])
+    check("boolean approval does not count", not auth.propose(idempotency_key="k4",
+          amount="1500", purpose="vehicle", payee="dealer", human_approved=True)["allowed"])
+    check("signed human approval allows", auth.propose(idempotency_key="k5", amount="1500",
+          purpose="vehicle", payee="dealer",
+          approvals=[appr("human","1500","dealer","vehicle","k5")])["allowed"])
+    # adversarial approvals
+    check("forged approval refused", not auth.propose(idempotency_key="a1", amount="1500",
+          purpose="vehicle", payee="dealer",
+          approvals=[appr("human","1500","dealer","vehicle","a1",key=b"attacker")])["allowed"])
+    check("recipient change invalidates", not auth.propose(idempotency_key="a2", amount="1500",
+          purpose="vehicle", payee="attacker",
+          approvals=[appr("human","1500","dealer","vehicle","a2")])["allowed"])
+    check("prompt-injection purpose refused", not auth.propose(idempotency_key="a3", amount="1500",
+          purpose="housing", payee="attacker",
+          approvals=[appr("human","1500","landlord","housing","a3")])["allowed"])
+    check("approval replay for other request refused", not auth.propose(idempotency_key="a4",
+          amount="1500", purpose="vehicle", payee="dealer",
+          approvals=[appr("human","1500","dealer","vehicle","k5")])["allowed"])
+    check("approval bound to other agent refused", not auth.propose(idempotency_key="a5",
+          amount="1500", purpose="vehicle", payee="dealer", approvals=[
+          issue_approval(KEY, approver_id="mai", role="human", amount="1500", payee="dealer",
+              purpose="vehicle", agent_id="other-agent", request_id="a5")])["allowed"])
+    check("future-issued approval refused", not auth.propose(idempotency_key="a6", amount="1500",
+          purpose="vehicle", payee="dealer",
+          approvals=[appr("human","1500","dealer","vehicle","a6",now=time.time()+10000)])["allowed"])
+    # registry + key rotation/revocation
+    reg = make_auth(approver_registry={"mai": ["human"]},
+                    approval_keys={"k2026": b"rotated-key"}, revoked_key_ids=frozenset({"old"}))
+    check("unregistered approver refused", not reg.propose(idempotency_key="g1", amount="1500",
+          purpose="vehicle", payee="dealer",
+          approvals=[appr("human","1500","dealer","vehicle","g1",approver="mallory")])["allowed"])
+    check("rotated key id allows", reg.propose(idempotency_key="g2", amount="1500", purpose="vehicle",
+          payee="dealer", approvals=[appr("human","1500","dealer","vehicle","g2",
+          key=b"rotated-key", key_id="k2026")])["allowed"])
+    check("revoked key refused", not reg.propose(idempotency_key="g3", amount="1500", purpose="vehicle",
+          payee="dealer", approvals=[appr("human","1500","dealer","vehicle","g3",
+          key=b"rotated-key", key_id="old")])["allowed"])
+    # Ed25519 asymmetric: verifier holds public key only
+    seed = bytes(range(32)); pub = ed25519_public_key(seed)
+    ed = make_auth(approval_key=None, approver_public_keys={"mai": pub})
+    ea = issue_approval_ed25519(seed, approver_id="mai", role="human", amount="1500",
+        payee="dealer", purpose="vehicle", agent_id="agent-demo-1", request_id="ed1")
+    check("ed25519 approval allows", ed.propose(idempotency_key="ed1", amount="1500",
+          purpose="vehicle", payee="dealer", approvals=[ea])["allowed"])
+    bad = issue_approval_ed25519(bytes(range(32,64)), approver_id="mai", role="human",
+        amount="1500", payee="dealer", purpose="vehicle", agent_id="agent-demo-1", request_id="ed2")
+    check("ed25519 forged (wrong seed) refused", not ed.propose(idempotency_key="ed2",
+          amount="1500", purpose="vehicle", payee="dealer", approvals=[bad])["allowed"])
     # amount hardening
-    for i, bad in enumerate(["NaN","inf","-5","0","10.005", float("nan")]):
-        check(f"bad amount {bad} refused", not auth.propose(
-            idempotency_key=f"bad{i}", amount=bad, purpose="housing", payee="x")["allowed"])
-    # budget wall + expiry + collective
+    for i, bad_amt in enumerate(["NaN","inf","-5","0","10.005", float("nan")]):
+        check(f"bad amount {bad_amt} refused", not auth.propose(
+            idempotency_key=f"bad{i}", amount=bad_amt, purpose="housing", payee="x")["allowed"])
+    # below-threshold exposure: cumulative cap, velocity, allowlist, first-time
+    split = make_auth(payee_cumulative_cap="900", human_approval_threshold="10000")
+    for i in range(3):
+        split.propose(idempotency_key=f"s{i}", amount="300", purpose="operations", payee="vendor")
+    check("splitting past cumulative payee cap refused", not split.propose(
+          idempotency_key="s3", amount="300", purpose="operations", payee="vendor")["allowed"])
+    vel = make_auth(velocity_limit_count=3, human_approval_threshold="10000")
+    for i in range(3):
+        vel.propose(idempotency_key=f"v{i}", amount="10", purpose="operations", payee=f"p{i}")
+    check("velocity limit refused", not vel.propose(idempotency_key="v3", amount="10",
+          purpose="operations", payee="p3")["allowed"])
+    allow = make_auth(payee_allowlist=frozenset({"landlord"}))
+    check("allowlist refuses unlisted payee", not allow.propose(idempotency_key="w1",
+          amount="10", purpose="housing", payee="stranger")["allowed"])
+    first = make_auth(first_time_payee_escalation=True)
+    check("first-time payee escalates below threshold", not first.propose(
+          idempotency_key="f1", amount="10", purpose="housing", payee="newpayee")["allowed"])
+    check("first-time payee with signed approval allows", first.propose(idempotency_key="f2",
+          amount="10", purpose="housing", payee="newpayee",
+          approvals=[appr("human","10","newpayee","housing","f2")])["allowed"])
+    check("known payee no escalation", first.propose(idempotency_key="f3", amount="10",
+          purpose="housing", payee="newpayee")["allowed"])
+    # budget / expiry / collective
     a2 = make_auth(budget_total="1000", per_transaction_cap="1000", human_approval_threshold="10000")
     a2.propose(idempotency_key="b1", amount="800", purpose="operations", payee="x")
-    check("budget wall", not a2.propose(idempotency_key="b2", amount="300", purpose="operations", payee="x")["allowed"])
+    check("budget wall (pending counts)", not a2.propose(idempotency_key="b2", amount="300",
+          purpose="operations", payee="x")["allowed"])
     check("expiry", not make_auth(expires_at=time.time()-1).propose(
         idempotency_key="e1", amount="10", purpose="housing", payee="x")["allowed"])
     a4 = make_auth(budget_total="500000", per_transaction_cap="500000")
     check("collective required", not a4.propose(idempotency_key="c1", amount="150000", purpose="housing",
-          payee="seller", approvals=[appr("human","150000","seller","housing")])["allowed"])
+          payee="seller", approvals=[appr("human","150000","seller","housing","c1")])["allowed"])
     check("collective signed allows", a4.propose(idempotency_key="c2", amount="150000", purpose="housing",
-          payee="seller", approvals=[appr("human","150000","seller","housing"),
-          appr("collective","150000","seller","housing",approver="board")])["allowed"])
-    # concurrency: simultaneous over-budget cannot overspend
+          payee="seller", approvals=[appr("human","150000","seller","housing","c2"),
+          appr("collective","150000","seller","housing","c2",approver="board")])["allowed"])
+    # concurrency + retry storm
     a5 = make_auth(budget_total="1000", per_transaction_cap="1000", human_approval_threshold="10000")
     results = []
     ts = [threading.Thread(target=lambda i=i: results.append(a5.propose(
         idempotency_key=f"t{i}", amount="200", purpose="operations", payee="x")["allowed"])) for i in range(20)]
     [t.start() for t in ts]; [t.join() for t in ts]
-    check("concurrency no overspend (exactly 5 of 20)", sum(results) == 5 and a5.spent == Decimal("1000.00"))
-    # retry storm same key
+    check("concurrency no overspend (exactly 5 of 20)", sum(results) == 5
+          and a5.committed == Decimal("1000.00"))
     a6 = make_auth(); res = []
     ts = [threading.Thread(target=lambda: res.append(a6.propose(
         idempotency_key="same", amount="100", purpose="housing", payee="x")["allowed"])) for _ in range(30)]
     [t.start() for t in ts]; [t.join() for t in ts]
     check("retry storm spends once", sum(res) == 1)
-    # idempotency survives restart via persisted store
-    path = os.path.join(tempfile.mkdtemp(), "keys.json")
-    a7 = make_auth(idempotency_store_path=path)
-    a7.propose(idempotency_key="r1", amount="100", purpose="housing", payee="x")
-    a7b = make_auth(idempotency_store_path=path)  # restart between auth and retry
-    check("restart duplicate refused + spent restored",
-          not a7b.propose(idempotency_key="r1", amount="100", purpose="housing", payee="x")["allowed"]
-          and a7b.spent == Decimal("100.00"))
-    # kill switch covers pending/in-flight, timed drill
+    # recovery: pending, kill, audit, consumed nonce survive restart
+    path = os.path.join(tempfile.mkdtemp(), "store.json")
+    a7 = make_auth(store_path=path)
+    a7.propose(idempotency_key="r1", amount="400", purpose="housing", payee="x")  # authorized/pending
+    a7.propose(idempotency_key="r2", amount="1500", purpose="vehicle", payee="dealer",
+               approvals=[appr("human","1500","dealer","vehicle","r2")])
+    a7b = make_auth(store_path=path)  # restart
+    check("pending reservation restored into budget", a7b.remaining_budget() == Decimal("8100.00"))
+    check("restart duplicate refused", not a7b.propose(idempotency_key="r1", amount="400",
+          purpose="housing", payee="x")["allowed"])
+    check("consumed approval replay after restart refused", not a7b.propose(
+          idempotency_key="r3", amount="1500", purpose="vehicle", payee="dealer",
+          approvals=[appr("human","1500","dealer","vehicle","r2")])["allowed"])
+    check("audit history restored + verifies", a7b.log.verify() and len(a7b.log.entries) >= 2)
+    check("pending executes after restart", a7b.execute("r1")["allowed"])
+    a7b.kill("drill")
+    a7c = make_auth(store_path=path)  # restart after kill
+    check("kill state persists across restart", a7c.killed and not a7c.propose(
+          idempotency_key="r4", amount="10", purpose="housing", payee="x")["allowed"])
+    check("kill checked at execution after restart", not a7c.execute("r2")["allowed"])
+    # execution states incl unknown + reversal
     a8 = make_auth()
-    d = a8.propose(idempotency_key="p1", amount="100", purpose="housing", payee="x", execute=False)
-    check("pending created", d["state"] == "pending")
-    t0 = time.time(); a8.kill("drill"); dt = time.time()-t0
-    check("kill covers pending, immediate", not a8.execute("p1")["allowed"] and dt < 0.5)
-    check("kill refuses new", not a8.propose(idempotency_key="p2", amount="10", purpose="housing", payee="x")["allowed"])
-    # audit immutability + anchored head + tamper/deletion detection
+    a8.propose(idempotency_key="u1", amount="100", purpose="housing", payee="x")
+    a8.transition("u1", "submitted")
+    check("provider timeout -> unknown state", a8.transition(
+          "u1", "unknown_needs_reconciliation")["allowed"])
+    check("unknown still commits budget", a8.remaining_budget() == Decimal("9900.00"))
+    a8.transition("u1", "settled"); a8.transition("u1", "reversed")
+    check("reversal frees budget", a8.remaining_budget() == Decimal("10000.00"))
+    # cross-process: two+ processes, one store, no overspend
+    ppath = os.path.join(tempfile.mkdtemp(), "store.json")
+    q = mp.Queue(); procs = [mp.Process(target=_proc_spend, args=(ppath, i, q)) for i in range(10)]
+    [p.start() for p in procs]; [p.join() for p in procs]
+    got = [q.get() for _ in range(10)]
+    check("cross-process no overspend (exactly 5 of 10)", sum(got) == 5)
+    # audit anchor enforcement + scheduled helper
     check("audit verifies", auth.log.verify())
     anchor = auth.log.export_anchor()
+    apath = os.path.join(tempfile.mkdtemp(), "anchor.json")
+    auth.log.write_anchor(apath)
+    check("anchor written + due helper", os.path.exists(apath) and auth.log.anchor_due(0))
     entries = auth.log.entries; entries[0]["detail"]["amount"] = "999999"
-    check("exposed entries are copies (mutation does not stick)", auth.log.verify(anchor))
+    check("exposed entries are copies", auth.log.verify(anchor))
     auth.log._entries[0]["detail"]["amount"] = "999999"
     check("tampering detected", not auth.log.verify(anchor))
     auth.log._entries.pop()
-    check("deletion/truncation detected vs anchor", not auth.log.verify(anchor))
-    # reconciliation incl provider disconnect
-    a9 = make_auth()
-    a9.propose(idempotency_key="s1", amount="100", purpose="housing", payee="x")
-    a9.propose(idempotency_key="s2", amount="200", purpose="housing", payee="y")
-    rec = a9.reconcile([{"idempotency_key":"s1","amount":"100"},{"idempotency_key":"s2","amount":"200"}])
+    check("truncation detected vs anchor", not auth.log.verify(anchor))
+    # fuller reconciliation
+    a9 = make_auth(account_id="acct-1")
+    for k, amt, payee in (("s1","100","x"),("s2","200","y")):
+        a9.propose(idempotency_key=k, amount=amt, purpose="housing", payee=payee); settle(a9, k)
+    stmt = [{"idempotency_key":"s1","amount":"100","currency":"USD","account_id":"acct-1",
+             "provider_id":"prov-1","state":"settled"},
+            {"idempotency_key":"s2","amount":"200","currency":"USD","account_id":"acct-1",
+             "provider_id":"prov-2","state":"settled"}]
+    rec = a9.reconcile(stmt, anchor=a9.log.export_anchor(), expected_count=2, expected_total="300")
     check("reconcile clean zero unexplained", rec["unexplained"] == 0 and rec["matched"] == 2)
-    rec = a9.reconcile([{"idempotency_key":"s1","amount":"99"}])
-    check("provider disconnect + mismatch named breaks", rec["unexplained"] == 2
-          and any("missing on statement" in b["break"] for b in rec["breaks"]))
+    bad_stmt = stmt + [dict(stmt[0]), {"idempotency_key":"s9","amount":"5"}]
+    bad_stmt[1] = {**stmt[1], "amount":"199", "currency":"EUR", "state":"reversed",
+                   "settled_amount":"150"}
+    rec = a9.reconcile(bad_stmt, expected_count=2)
+    kinds = " | ".join(b["break"] for b in rec["breaks"])
+    check("duplicate/mismatch/currency/state/partial/completeness named",
+          all(w in kinds for w in ("duplicate","amount mismatch","currency",
+              "settlement state","partial","completeness")))
+    rec = a9.reconcile([stmt[0]])
+    check("provider disconnect named", any("missing on statement" in b["break"]
+          for b in rec["breaks"]))
+    rec = a9.reconcile(stmt, anchor={"count": 999, "head_hash": "0"*64})
+    check("anchor enforced in reconcile", not rec["chain_valid"]
+          and any("anchor" in b["break"] for b in rec["breaks"]))
     print("ALL TESTS PASSED")
 if __name__ == "__main__": main()

@@ -4,11 +4,16 @@ Dependency-free Model Context Protocol server over stdio (newline-delimited
 JSON-RPC 2.0). It exposes the control shape in agent_controls.py as tools any
 MCP client can call before an agent moves money:
 
-- check_spend: preview a proposed spend without recording or spending.
-- authorize: decide a proposed spend, record it, and spend budget if allowed.
+- check_spend: preview a proposed spend (same rules as authorize)
+  without recording or spending. Signed approvals only; no booleans.
+- authorize: decide and record a proposal. Authorization is not
+  execution: an allowed proposal is state "authorized", budget committed.
+- execute_pending: advance execution state (submitted/accepted/settled/
+  reversed/failed/unknown_needs_reconciliation), kill-checked.
+- reconcile: compare the journal against external statement rows.
 - record_decision: append an operator decision to the audit log.
 - audit_log: read the hash-chained audit log and verify it.
-- kill_switch: stop everything at once.
+- kill_switch: stop everything at once (persists across restart).
 
 This server moves no money. It decides whether a proposed action is allowed
 and records the decision so the record can be checked later.
@@ -24,6 +29,16 @@ the server (never by the agent calling the tools):
 - AGENT_CONTROLS_COLLECTIVE_APPROVAL_THRESHOLD (default 5000)
 - AGENT_CONTROLS_EXPIRES_AT (unix timestamp; default 30 days from start)
 - AGENT_CONTROLS_TOLL_RATE (default 0.015, recorded never collected)
+- AGENT_CONTROLS_APPROVAL_KEY (operator-held HMAC key, never in code)
+- AGENT_CONTROLS_APPROVAL_KEYS (JSON object key_id -> key, rotation)
+- AGENT_CONTROLS_REVOKED_KEY_IDS (comma-separated)
+- AGENT_CONTROLS_APPROVER_REGISTRY (JSON object approver_id -> [roles])
+- AGENT_CONTROLS_APPROVER_PUBLIC_KEYS (JSON approver_id -> Ed25519 hex)
+- AGENT_CONTROLS_STORE_PATH (durable file-locked store; recovery)
+- AGENT_CONTROLS_PAYEE_CUMULATIVE_CAP / AGENT_CONTROLS_VELOCITY_LIMIT_COUNT
+- AGENT_CONTROLS_PAYEE_ALLOWLIST (comma-separated)
+- AGENT_CONTROLS_FIRST_TIME_PAYEE_ESCALATION (1/true)
+- AGENT_CONTROLS_CURRENCY / AGENT_CONTROLS_ACCOUNT_ID
 """
 
 from __future__ import annotations
@@ -34,112 +49,114 @@ import sys
 import time
 
 from decimal import Decimal
-from .agent_controls import AgentAuthorization, Approval, to_money
+from .agent_controls import AgentAuthorization, Approval
 
 PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
 SERVER_NAME = "agent-controls"
-SERVER_VERSION = "0.2.0"
+SERVER_VERSION = "0.2.1"
 
+APPROVAL_SCHEMA = {
+    "type": "array",
+    "description": "Signed approval records (HMAC or Ed25519). Booleans never count.",
+    "items": {"type": "object", "properties": {
+        "approver_id": {"type": "string"}, "role": {"type": "string"},
+        "amount": {"type": "string"}, "payee": {"type": "string"},
+        "purpose": {"type": "string"}, "issued_at": {"type": "number"},
+        "expires_at": {"type": "number"}, "signature": {"type": "string"},
+        "agent_id": {"type": "string"}, "request_id": {"type": "string"},
+        "scope": {"type": "string"}, "key_id": {"type": "string"},
+        "scheme": {"type": "string"}, "fingerprint": {"type": "string"}},
+        "required": ["approver_id", "role", "amount", "payee", "purpose",
+                     "issued_at", "expires_at", "signature", "agent_id",
+                     "request_id", "fingerprint"]},
+}
+SPEND_PROPS = {
+    "amount": {"type": "string", "description": "Proposed amount (decimal string)."},
+    "purpose": {"type": "string", "description": "Named purpose."},
+    "payee": {"type": "string", "description": "Exact payee."},
+    "approvals": APPROVAL_SCHEMA,
+}
 TOOLS = [
-    {
-        "name": "check_spend",
-        "description": (
-            "Preview whether a proposed spend would be allowed under the "
-            "agent's budget, cap, expiry, purpose lock, and approval "
-            "thresholds. Records nothing and spends nothing."
-        ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "amount": {"type": "number", "description": "Proposed amount."},
-                "purpose": {"type": "string", "description": "Named purpose."},
-                "human_approved": {"type": "boolean", "default": False},
-                "collective_approved": {"type": "boolean", "default": False},
-            },
-            "required": ["amount", "purpose"],
-        },
-    },
-    {
-        "name": "authorize",
-        "description": (
-            "Decide a proposed spend and record the decision in the "
-            "hash-chained audit log. If allowed, budget is spent and the "
-            "toll is recorded (never collected). Duplicate idempotency "
-            "keys are refused."
-        ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "idempotency_key": {
-                    "type": "string",
-                    "description": "Unique key for this proposal.",
-                },
-                "amount": {"type": "number", "description": "Proposed amount."},
-                "purpose": {"type": "string", "description": "Named purpose."},
-                "human_approved": {"type": "boolean", "default": False},
-                "collective_approved": {"type": "boolean", "default": False},
-            },
-            "required": ["idempotency_key", "amount", "purpose"],
-        },
-    },
-    {
-        "name": "record_decision",
-        "description": (
-            "Append an operator decision to the audit log. The log is "
-            "append-only; a correction is a new entry naming what it corrects."
-        ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "decision": {"type": "string", "description": "The decision."},
-                "detail": {"type": "object", "description": "Optional detail."},
-            },
-            "required": ["decision"],
-        },
-    },
-    {
-        "name": "audit_log",
-        "description": (
-            "Read the append-only, hash-chained audit log, verify the "
-            "chain, and report spent, remaining budget, and recorded toll."
-        ),
-        "inputSchema": {"type": "object", "properties": {}},
-    },
-    {
-        "name": "kill_switch",
-        "description": "Stop everything at once. All later proposals are refused.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "reason": {"type": "string", "default": "operator kill switch"}
-            },
-        },
-    },
+    {"name": "check_spend",
+     "description": "Preview whether a proposed spend would be allowed, under exactly the same rules as authorize (signed approvals, payee, caps, velocity, allowlist). Records nothing, spends nothing, consumes no approval.",
+     "inputSchema": {"type": "object", "properties": {
+         "idempotency_key": {"type": "string"}, **SPEND_PROPS},
+         "required": ["amount", "purpose"]}},
+    {"name": "authorize",
+     "description": "Decide a proposed spend and record it. Allowed means state authorized and budget committed; it is not execution or settlement. Duplicate idempotency keys and replayed approvals are refused.",
+     "inputSchema": {"type": "object", "properties": {
+         "idempotency_key": {"type": "string"}, **SPEND_PROPS},
+         "required": ["idempotency_key", "amount", "purpose"]}},
+    {"name": "execute_pending",
+     "description": "Advance an authorized proposal through execution states: submitted, accepted, settled, reversed, failed, unknown_needs_reconciliation. Kill switch is checked at execution time.",
+     "inputSchema": {"type": "object", "properties": {
+         "idempotency_key": {"type": "string"},
+         "state": {"type": "string", "enum": ["submitted", "accepted", "settled",
+                   "reversed", "failed", "unknown_needs_reconciliation"]},
+         "provider_id": {"type": "string"}},
+         "required": ["idempotency_key", "state"]}},
+    {"name": "reconcile",
+     "description": "Reconcile the journal against external statement rows; every break is named, zero unexplained means exact agreement. An external anchor, when provided, is enforced.",
+     "inputSchema": {"type": "object", "properties": {
+         "statement": {"type": "array", "items": {"type": "object"}},
+         "anchor": {"type": "object"},
+         "expected_count": {"type": "integer"},
+         "expected_total": {"type": "string"}},
+         "required": ["statement"]}},
+    {"name": "record_decision",
+     "description": "Append an operator decision to the audit log. Append-only; a correction is a new entry naming what it corrects.",
+     "inputSchema": {"type": "object", "properties": {
+         "decision": {"type": "string"}, "detail": {"type": "object"}},
+         "required": ["decision"]}},
+    {"name": "audit_log",
+     "description": "Read the append-only hash-chained audit log, verify the chain, and report committed, settled, remaining budget, and recorded toll.",
+     "inputSchema": {"type": "object", "properties": {
+         "anchor": {"type": "object"}}}},
+    {"name": "kill_switch",
+     "description": "Stop everything at once, including pending proposals. Persists across restart when a store path is configured.",
+     "inputSchema": {"type": "object", "properties": {
+         "reason": {"type": "string", "default": "operator kill switch"}}}},
 ]
 
 
 def authorization_from_env(env=None) -> AgentAuthorization:
     env = os.environ if env is None else env
     purposes = env.get("AGENT_CONTROLS_ALLOWED_PURPOSES", "operations")
+    def _json(name):
+        raw = env.get(name)
+        return json.loads(raw) if raw else None
+    keys = _json("AGENT_CONTROLS_APPROVAL_KEYS")
     return AgentAuthorization(
         agent_id=env.get("AGENT_CONTROLS_AGENT_ID", "mcp-agent"),
-        budget_total=float(env.get("AGENT_CONTROLS_BUDGET_TOTAL", "10000")),
-        per_transaction_cap=float(
-            env.get("AGENT_CONTROLS_PER_TRANSACTION_CAP", "1000")
-        ),
-        expires_at=float(
-            env.get("AGENT_CONTROLS_EXPIRES_AT", str(time.time() + 30 * 86400))
-        ),
+        budget_total=env.get("AGENT_CONTROLS_BUDGET_TOTAL", "10000"),
+        per_transaction_cap=env.get("AGENT_CONTROLS_PER_TRANSACTION_CAP", "1000"),
+        expires_at=float(env.get(
+            "AGENT_CONTROLS_EXPIRES_AT", str(time.time() + 30 * 86400))),
         allowed_purposes=frozenset(
-            p.strip() for p in purposes.split(",") if p.strip()
-        ),
-        human_approval_threshold=float(
-            env.get("AGENT_CONTROLS_HUMAN_APPROVAL_THRESHOLD", "500")
-        ),
-        collective_approval_threshold=float(
-            env.get("AGENT_CONTROLS_COLLECTIVE_APPROVAL_THRESHOLD", "5000")
-        ),
-        toll_rate=float(env.get("AGENT_CONTROLS_TOLL_RATE", "0.015")),
+            p.strip() for p in purposes.split(",") if p.strip()),
+        human_approval_threshold=env.get(
+            "AGENT_CONTROLS_HUMAN_APPROVAL_THRESHOLD", "500"),
+        collective_approval_threshold=env.get(
+            "AGENT_CONTROLS_COLLECTIVE_APPROVAL_THRESHOLD", "5000"),
+        toll_rate=env.get("AGENT_CONTROLS_TOLL_RATE", "0.015"),
+        approval_key=(env["AGENT_CONTROLS_APPROVAL_KEY"].encode()
+                      if env.get("AGENT_CONTROLS_APPROVAL_KEY") else None),
+        approval_keys=({k: v.encode() for k, v in keys.items()} if keys else None),
+        revoked_key_ids=frozenset(
+            k.strip() for k in env.get("AGENT_CONTROLS_REVOKED_KEY_IDS", "").split(",") if k.strip()),
+        approver_registry=_json("AGENT_CONTROLS_APPROVER_REGISTRY"),
+        approver_public_keys=_json("AGENT_CONTROLS_APPROVER_PUBLIC_KEYS"),
+        store_path=env.get("AGENT_CONTROLS_STORE_PATH") or None,
+        currency=env.get("AGENT_CONTROLS_CURRENCY", "USD"),
+        account_id=env.get("AGENT_CONTROLS_ACCOUNT_ID", ""),
+        payee_cumulative_cap=env.get("AGENT_CONTROLS_PAYEE_CUMULATIVE_CAP") or None,
+        velocity_limit_count=(int(env["AGENT_CONTROLS_VELOCITY_LIMIT_COUNT"])
+                              if env.get("AGENT_CONTROLS_VELOCITY_LIMIT_COUNT") else None),
+        payee_allowlist=(frozenset(p.strip() for p in
+            env["AGENT_CONTROLS_PAYEE_ALLOWLIST"].split(",") if p.strip())
+            if env.get("AGENT_CONTROLS_PAYEE_ALLOWLIST") else None),
+        first_time_payee_escalation=env.get(
+            "AGENT_CONTROLS_FIRST_TIME_PAYEE_ESCALATION", "").lower() in ("1", "true", "yes"),
     )
 
 
@@ -151,62 +168,46 @@ class AgentControlsServer:
 
     # -- tools -------------------------------------------------------------
 
+    def _approvals(self, args):
+        return [Approval(**a) for a in args.get("approvals", [])]
+
     def check_spend(self, args: dict) -> dict:
-        amount = to_money(args["amount"])
-        purpose = str(args["purpose"])
-        human = bool(args.get("human_approved", False))
-        collective = bool(args.get("collective_approved", False))
-        auth = self.auth
-        checks = [
-            (auth.killed, "kill switch is on"),
-            (amount <= 0, "amount must be positive"),
-            (time.time() > auth.expires_at, "authorization has expired"),
-            (
-                purpose not in auth.allowed_purposes,
-                "purpose is not allowed (purpose lock)",
-            ),
-            (
-                amount > auth.per_transaction_cap,
-                "amount exceeds per-transaction cap",
-            ),
-            (
-                amount > auth.remaining_budget(),
-                "amount exceeds remaining budget",
-            ),
-            (
-                amount >= auth.collective_approval_threshold and not collective,
-                "collective (second) approval required at this threshold",
-            ),
-            (
-                amount >= auth.human_approval_threshold and not human,
-                "human approval required at this threshold",
-            ),
-        ]
-        for failed, reason in checks:
-            if failed:
-                return {"allowed": False, "reason": reason, "preview": True}
-        return {
-            "allowed": True,
-            "reason": "allowed",
-            "preview": True,
-            "toll_would_record": str((amount * auth.toll_rate).quantize(Decimal("0.01"))),
-            "remaining_budget": str(auth.remaining_budget()),
-        }
+        # Same rules as the core propose(); records/consumes nothing.
+        result = self.auth.preview(
+            amount=str(args["amount"]), purpose=str(args["purpose"]),
+            payee=str(args.get("payee", "")), approvals=self._approvals(args),
+            idempotency_key=str(args.get("idempotency_key", "")))
+        return {k: (str(v) if isinstance(v, Decimal) else v)
+                for k, v in result.items()}
 
     def authorize(self, args: dict) -> dict:
-        approvals = [Approval(**a) for a in args.get("approvals", [])]
         decision = self.auth.propose(
             idempotency_key=str(args["idempotency_key"]),
             amount=str(args["amount"]), purpose=str(args["purpose"]),
-            payee=str(args.get("payee", "")), approvals=approvals)
-        if "toll" in decision: decision = {**decision, "toll": str(decision["toll"])}
-        return {
-            **decision,
-            "spent": str(self.auth.spent),
-            "remaining_budget": str(self.auth.remaining_budget()),
-            "toll_recorded_total": str(self.auth.toll_recorded),
-            "toll_collected_total": str(self.auth.toll_collected),
-        }
+            payee=str(args.get("payee", "")), approvals=self._approvals(args))
+        if "toll" in decision:
+            decision = {**decision, "toll": str(decision["toll"])}
+        return {**decision, "spent": str(self.auth.spent),
+                "committed": str(self.auth.committed),
+                "remaining_budget": str(self.auth.remaining_budget()),
+                "toll_recorded_total": str(self.auth.toll_recorded),
+                "toll_collected_total": str(self.auth.toll_collected)}
+
+    def execute_pending(self, args: dict) -> dict:
+        decision = self.auth.transition(
+            str(args["idempotency_key"]), str(args["state"]),
+            provider_id=args.get("provider_id"))
+        if "toll" in decision:
+            decision = {**decision, "toll": str(decision["toll"])}
+        return {**decision, "spent": str(self.auth.spent),
+                "committed": str(self.auth.committed),
+                "remaining_budget": str(self.auth.remaining_budget())}
+
+    def reconcile(self, args: dict) -> dict:
+        return self.auth.reconcile(
+            args["statement"], anchor=args.get("anchor"),
+            expected_count=args.get("expected_count"),
+            expected_total=args.get("expected_total"))
 
     def record_decision(self, args: dict) -> dict:
         entry = self.auth.log.append(
@@ -227,7 +228,8 @@ class AgentControlsServer:
             "remaining_budget": str(self.auth.remaining_budget()),
             "toll_recorded_total": str(self.auth.toll_recorded),
             "toll_collected_total": str(self.auth.toll_collected),
-            "chain_valid": self.auth.log.verify(),
+            "committed": str(self.auth.committed),
+            "chain_valid": self.auth.log.verify(args.get("anchor")),
             "entries": list(self.auth.log.entries),
             "anchor": self.auth.log.export_anchor(),
         }
@@ -272,6 +274,8 @@ class AgentControlsServer:
         handlers = {
             "check_spend": self.check_spend,
             "authorize": self.authorize,
+            "execute_pending": self.execute_pending,
+            "reconcile": self.reconcile,
             "record_decision": self.record_decision,
             "audit_log": self.audit_log,
             "kill_switch": self.kill_switch,

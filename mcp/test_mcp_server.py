@@ -49,6 +49,17 @@ def main():
     env["AGENT_CONTROLS_ALLOWED_PURPOSES"] = "operations"
     env["AGENT_CONTROLS_HUMAN_APPROVAL_THRESHOLD"] = "500"
     env["AGENT_CONTROLS_COLLECTIVE_APPROVAL_THRESHOLD"] = "5000"
+    env["AGENT_CONTROLS_AGENT_ID"] = "mcp-agent"
+    env["AGENT_CONTROLS_APPROVAL_KEY"] = "operator-test-key-not-a-secret"
+    import tempfile
+    env["AGENT_CONTROLS_STORE_PATH"] = os.path.join(tempfile.mkdtemp(), "store.json")
+    sys.path.insert(0, SRC)
+    from dataclasses import asdict
+    from agent_controls_kit.agent_controls import issue_approval
+    def signed(req, amount, payee="vendor"):
+        return asdict(issue_approval(b"operator-test-key-not-a-secret",
+            approver_id="mai", role="human", amount=amount, payee=payee,
+            purpose="operations", agent_id="mcp-agent", request_id=req))
     proc = subprocess.Popen(
         [sys.executable, "-m", "agent_controls_kit"],
         stdin=subprocess.PIPE,
@@ -80,9 +91,15 @@ def main():
 
         listed = rpc(proc, 2, "tools/list")
         names = [t["name"] for t in listed["result"]["tools"]]
-        check("tools/list exposes all five tools",
-              names == ["check_spend", "authorize", "record_decision",
-                        "audit_log", "kill_switch"])
+        check("tools/list exposes all seven tools",
+              names == ["check_spend", "authorize", "execute_pending",
+                        "reconcile", "record_decision", "audit_log", "kill_switch"])
+        schema_text = json.dumps(listed["result"]["tools"])
+        check("no boolean approvals in any schema",
+              "human_approved" not in schema_text
+              and "collective_approved" not in schema_text)
+        check("schema advertises signed approvals + payee",
+              "approvals" in schema_text and "payee" in schema_text)
         check("every tool carries an input schema",
               all("inputSchema" in t for t in listed["result"]["tools"]))
 
@@ -96,8 +113,9 @@ def main():
             "purpose": "operations"}))
         check("authorize allows within controls",
               allowed["allowed"] is True and allowed["toll"] == "3.75")
-        check("authorize spends budget",
-              allowed["remaining_budget"] == "9750.00")
+        check("authorize commits budget, not execution",
+              allowed["remaining_budget"] == "9750.00"
+              and allowed["state"] == "authorized" and allowed["spent"] == "0")
 
         refused = payload(call_tool(proc, 5, "authorize", {
             "idempotency_key": "invoice-002", "amount": 250,
@@ -107,10 +125,41 @@ def main():
 
         needs_human = payload(call_tool(proc, 6, "authorize", {
             "idempotency_key": "invoice-003", "amount": 750,
-            "purpose": "operations"}))
-        check("authorize refuses above human threshold without approval",
+            "purpose": "operations", "payee": "vendor",
+            "human_approved": True}))
+        check("boolean approval refused above threshold",
               needs_human["allowed"] is False
               and "human approval" in needs_human["reason"])
+        preview_signed = payload(call_tool(proc, 60, "check_spend", {
+            "idempotency_key": "invoice-004a", "amount": 750,
+            "purpose": "operations", "payee": "vendor",
+            "approvals": [signed("invoice-004a", "750")]}))
+        check("check_spend same rules: signed approval previews allowed",
+              preview_signed["allowed"] is True)
+        signed_ok = payload(call_tool(proc, 61, "authorize", {
+            "idempotency_key": "invoice-004a", "amount": 750,
+            "purpose": "operations", "payee": "vendor",
+            "approvals": [signed("invoice-004a", "750")]}))
+        check("signed approval authorizes (preview consumed nothing)",
+              signed_ok["allowed"] is True)
+        replay = payload(call_tool(proc, 62, "authorize", {
+            "idempotency_key": "invoice-004b", "amount": 750,
+            "purpose": "operations", "payee": "vendor",
+            "approvals": [signed("invoice-004a", "750")]}))
+        check("approval replay refused", replay["allowed"] is False)
+        for i, state in enumerate(["submitted", "accepted", "settled"]):
+            step = payload(call_tool(proc, 63 + i, "execute_pending", {
+                "idempotency_key": "invoice-001", "state": state,
+                "provider_id": "prov-1"}))
+        check("execute_pending settles", step["allowed"] is True
+              and step["state"] == "settled" and step["spent"] == "250.00")
+        rec = payload(call_tool(proc, 66, "reconcile", {"statement": [
+            {"idempotency_key": "invoice-001", "amount": "250",
+             "state": "settled", "provider_id": "prov-1"},
+            {"idempotency_key": "invoice-004a", "amount": "750",
+             "state": "authorized"}]}))
+        check("reconcile clean via MCP", rec["unexplained"] == 0
+              and rec["matched"] == 2)
 
         duplicate = payload(call_tool(proc, 7, "authorize", {
             "idempotency_key": "invoice-001", "amount": 250,
@@ -127,7 +176,7 @@ def main():
         log = payload(call_tool(proc, 9, "audit_log", {}))
         check("audit_log chain verifies", log["chain_valid"] is True)
         check("audit_log reports spent and toll recorded, none collected",
-              log["spent"] == "250.00" and log["toll_recorded_total"] == "3.75"
+              log["spent"] == "250.00" and log["toll_recorded_total"] == "15.00"
               and log["toll_collected_total"] == "0")
 
         killed = payload(call_tool(proc, 10, "kill_switch",

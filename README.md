@@ -1,6 +1,6 @@
 # Agent Controls Kit
 
-Version 0.2.0. Hardened from independent AI collaboration review (ChatGPT + Claude, Dec 2026).
+Version 0.2.1. Hardened from independent AI collaboration review (ChatGPT + Claude, Dec 2026).
 
 A small, dependency-free reference implementation of the controls an AI
 agent should operate under before it is allowed to move money.
@@ -68,7 +68,7 @@ decision = auth.propose(
     amount=500.0,
     purpose="housing",
 )
-print(decision)          # {'allowed': True, 'reason': 'allowed', 'toll': 7.5}
+print(decision)  # authorized; execution states advance separately
 print(auth.log.verify()) # True
 ```
 
@@ -110,3 +110,62 @@ Author: Johnathon Lewis Vasquez-Berg.
   purpose, simultaneous over-budget, retry storm, restart between
   authorization and execution, provider-disconnect reconciliation, and log
   tampering/deletion are all covered in `test_agent_controls.py`.
+
+## v0.2.1 hardening
+
+Second collaboration pass (ChatGPT + Claude) applied:
+
+- **Recovery correctness.** With `store_path` set, pending reservations,
+  kill-switch state, consumed approval nonces, toll record, and audit
+  history persist and restore across restart; pending amounts count
+  against remaining budget after recovery.
+- **Execution-state separation.** `propose()` authorizes by default;
+  authorization is not execution. States are distinct: authorized,
+  submitted, accepted, settled, reversed, failed, and
+  unknown_needs_reconciliation (provider timeouts never assume success
+  or failure). `spent` counts settled only; `committed` counts every
+  active state.
+- **Approval provenance binding.** Signed approvals bind agent identity,
+  unique request id, scope, and transaction fingerprint; nonces are
+  consumed once (replay refused, even after restart), `issued_at` is
+  validated, and approver roles are checked against an operator registry.
+- **Asymmetric option.** Ed25519 approvals (`issue_approval_ed25519`,
+  approver holds the private seed, wrapper holds only the public key)
+  beside HMAC, which now supports key rotation by key id and revocation.
+  HMAC remains symmetric: see THREAT_MODEL.md for custody guidance.
+- **Below-threshold exposure.** Cumulative-per-payee cap and velocity
+  limit against splitting, payee allowlist, and first-time-payee
+  escalation to human approval at any amount.
+- **Durable integrity.** External anchors are enforced in `verify()` and
+  `reconcile()`; `write_anchor()`/`anchor_due()` support scheduled
+  anchoring; log entries are written before execution state advances.
+- **Fuller reconciliation.** Currency, account, provider id, settlement
+  state, duplicate statement rows, partial settlements, fees, and
+  completeness (expected count/total, period) all name breaks.
+- **Cross-process safety.** The durable store is file-locked with
+  reload-before-write, so two processes sharing one store cannot
+  overspend. Crash/restart and cross-process tests included.
+- **MCP parity.** The MCP schema advertises signed approvals and payee
+  (no boolean approvals anywhere), environment config carries the
+  approval key and store path, `check_spend` runs the core rules, and
+  `execute_pending`/`reconcile` tools expose pending execution and
+  reconciliation.
+- **Threat model and disclosure.** See THREAT_MODEL.md and SECURITY.md.
+
+## Reference deployment (the choke point)
+
+The controls only bite if the wrapper is the sole path to money:
+
+1. The agent can call only the MCP tools (or the library API). It holds
+   no rail credentials, no approval keys, and no direct network route
+   to the bank or payment provider.
+2. A separate execution service, holding rail credentials in HSM/KMS
+   custody, submits only proposals in state `authorized`, then advances
+   submitted/accepted/settled from provider confirmations.
+3. Approvers sign on their own devices (Ed25519 seed or HMAC key in
+   custody); the approver UI shows ground-truth payee and amount from
+   the proposal record, never agent-authored text.
+4. The store and the external anchor live on independent storage; the
+   anchor is written on a schedule and checked in reconciliation.
+5. Reconciliation runs continuously against the provider statement with
+   alerting on any unexplained break; the kill switch is drilled.
