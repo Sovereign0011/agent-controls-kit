@@ -111,3 +111,23 @@ named three code findings — anchorless core reconcile, anchor history
 durability, execution crash-safety — closed in v0.3.2-v0.3.4 with
 tests. The ChatGPT loop continues toward a complete live-capability
 rating; no such rating is claimed yet.
+
+## Blocker status after v0.3.6 (published December 19, 2026)
+
+ChatGPT pass 6 (92/100 on v0.3.4) and Gemini passes 1-2 (82, then 88
+with local fixes) findings that are code-addressable are closed
+locally: anchor cross-process lock, sequence validation, separate
+signed checkpoint with tail-deletion detection; atomic execution
+claiming with lease and uncertainty states; reservation TTL/reaper;
+canonical approval digest; rail finality binding; clock-skew
+tolerance; quorum rule; MCP schema strictness; SBOM; manifest
+exact-commit/signature enforcement; 10-case adversarial matrix tests.
+
+Unchanged external gates: independent human security review, real
+sandbox-rail/shadow pilot reported by non-authors over weeks, HSM/KMS
+key ceremony and custody, restricted live pilot. Version 0.3.6 was
+published December 19, 2026 at the author's direction so human
+reviewers can download, reproduce, and use it themselves. ChatGPT
+closed pass 8 at 97/100 provisional and Gemini closed pass 4 at
+96/100 provisional; both said the last points are external, and no
+A100 is claimed.

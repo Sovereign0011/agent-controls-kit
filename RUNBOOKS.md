@@ -107,3 +107,27 @@ then revoking the old; revoke immediately on suspected compromise
 - Incident channel: [where pages land; who can declare stop-the-line]
 
 A deployment with these placeholders unfilled is not launch-ready.
+
+## v0.3.5 operations (local)
+
+- **Anchor checkpoint retention.** The signed latest checkpoint lives
+  in its own file (`ANCHOR_CHECKPOINT_PATH`, default
+  `<history>.checkpoint.json`) and must be retained separately from
+  the history file (different volume/backup set). A checkpoint/history
+  mismatch, missing checkpoint over nonempty history, or sequence gap
+  is a stop-the-line incident: do not append, preserve both files.
+- **Execution claim leases.** A claim stuck in `submitting` blocks
+  recovery until its lease expires (`submission_lease_seconds`,
+  default 300); after expiry recovery reuses the same provider
+  idempotency key. `uncertain` claims mean the provider may have
+  executed: reconcile against the provider before any manual retry.
+- **Reservation reaper.** Run `reap_expired_reservations()` on a
+  schedule when a TTL is configured. Submitted and submission-started
+  reservations are never reaped; a reaped key is dead forever.
+- **Finality handling.** Treat provisional settlement as returnable:
+  do not release goods/funds against `provisional_spent`; only
+  `final_spent` is rail-final. A `returned` reversal after final
+  settlement is a named break requiring operator review.
+- **Clock skew.** Keep NTP healthy; `clock_skew_seconds` (default 300)
+  is tolerance, not a substitute for synchronized clocks. Skew beyond
+  tolerance refuses approvals/confirmations/anchors by design.

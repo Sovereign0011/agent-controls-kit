@@ -167,3 +167,66 @@ freshness, recovery by idempotency key, crash-boundary tests.
 The loop continues toward a complete live-capability rating; 90/100
 is ChatGPT's provisional engineering assessment, not a certification,
 and no A100/live rating is claimed.
+
+## ChatGPT pass 6 — 92/100 (A-, strong reference)
+
+Reviewed published v0.3.4, commit `5545783c`. Rating 92/100, A-,
+strong reference, up from provisional 90/100. Three findings, closed
+in local v0.3.5: (1) anchor history append lacked a cross-process lock
+across the complete read/check/write, sequence validation, and a
+separately retained latest checkpoint, so prefix rollback / tail
+deletion was not detected; (2) execution reservation claiming was not
+an atomic compare-and-set inside the file lock under concurrent
+callers, termination, restart, and provider uncertainty; (3) the
+release manifest and reproduce path did not enforce an exact
+commit/manifest match with signature verification. The loop continues
+toward complete live capability; 92/100 is ChatGPT's engineering
+assessment, not a certification.
+
+## Gemini passes 1-2 — 82/100, then 88/100
+
+First pass: 82/100, strong architecture, not yet A-. Gemini had not
+read the diff and noted a simulated pilot cannot price real-rail
+ambiguity. Breaks named: approval fatigue / payload drift (canonical
+UI digests), confirmation vs rail finality (chargebacks, ACH returns,
+reorgs, partial settlement), split-brain orphan reservations
+(TTL/reaper, retry storms, clock skew), budget fragmentation across
+sub-agents/currencies/FX and MCP schema poisoning, purpose-lock
+legitimate edits and tolerances. It would adopt out-of-band execution,
+Decimal money, pre-success idempotency with TTL, immutable purpose,
+anchored audit, and named breaks. Evidence asked: SBOM/lockfiles/
+static analysis, key ceremony/HSM, chaos failure injection,
+human-gate quorum tests, shadow pilot.
+
+Local v0.3.5 folds in the code-addressable items: reservation
+TTL/reaper with slow-rail pin, canonical approval digest rendering,
+finality states (provisional/final/returned) bound into confirmations,
+clock-skew tolerance, quorum distinct-approver rule, MCP schema
+strictness, SBOM generation, and the 10-case adversarial matrix as
+tests (`test_adversarial_matrix.py`).
+
+Second pass, with the local fixes described: 88/100, strong
+pre-pilot, below ChatGPT's 92 until external eyes and a real rail.
+That boundary stands: independent review, real sandbox-rail/shadow
+pilot, HSM/KMS custody, and restricted live pilot remain external
+gates. Budget fragmentation across currencies/FX and purpose-lock
+edit tolerances remain design questions for the final version, not
+claimed solved here.
+
+## Gemini passes 3-4 and ChatGPT passes 7-8 — 96/100 and 97/100 provisional
+
+Gemini pass 3 rated the then-local v0.3.6 state 92/100 (A-,
+reviewer-ready release candidate). Gemini pass 4 closed at 96/100
+provisional (A, release-ready reference kit pending external
+reality). ChatGPT pass 7 reported 96/100 provisional, and pass 8
+closed at 97/100 provisional (A, advanced qualification), based on
+the reported v0.3.6 state rather than direct inspection of the
+private build. Both reviewers said the private-verification ceiling
+was essentially reached and the last points are external:
+independent audit, human reviewers downloading and reproducing the
+kit themselves, human red team, and a capped real-rail pilot.
+
+Version 0.3.6 was published December 19, 2026 at the author's
+direction so human reviewers can download, reproduce, and use it
+themselves. No A100 is claimed, and neither rating is independent
+human assurance or a certification.

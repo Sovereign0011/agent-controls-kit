@@ -1,0 +1,305 @@
+{
+  "bomFormat": "CycloneDX",
+  "components": [
+    {
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "3841db5c48f9427e33c360d0c48dcf7eca09aa71a0aed9d6242d738b7bbca1d4"
+        }
+      ],
+      "licenses": [
+        {
+          "license": {
+            "id": "Apache-2.0"
+          }
+        }
+      ],
+      "name": "agent_controls.py",
+      "type": "file"
+    },
+    {
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "cc016f344505b2e1803423319ee790c11f224ced2215242b65cbb56e6c70c5e2"
+        }
+      ],
+      "licenses": [
+        {
+          "license": {
+            "id": "Apache-2.0"
+          }
+        }
+      ],
+      "name": "anchor_service.py",
+      "type": "file"
+    },
+    {
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "8501c2e2764cd88e4ac68ba00d3504f53b646a3117ddde79dcb6fa029a89f2b9"
+        }
+      ],
+      "licenses": [
+        {
+          "license": {
+            "id": "Apache-2.0"
+          }
+        }
+      ],
+      "name": "execution_service.py",
+      "type": "file"
+    },
+    {
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "a0e356b7ee84acc07fd7c094ff5a3e3b0fd7ddf9564a2c456c6ea756bafe9da4"
+        }
+      ],
+      "licenses": [
+        {
+          "license": {
+            "id": "Apache-2.0"
+          }
+        }
+      ],
+      "name": "sandbox_pilot.py",
+      "type": "file"
+    },
+    {
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "3fe4377b076274d1c6b478fa2d5c254909a7b5ec881b8e6cbbe1551fc6c4a358"
+        }
+      ],
+      "licenses": [
+        {
+          "license": {
+            "id": "Apache-2.0"
+          }
+        }
+      ],
+      "name": "deployment_check.py",
+      "type": "file"
+    },
+    {
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "968275ed4d5ed9c355b887dd65a0b508d84c6121540dc14076e570c456936416"
+        }
+      ],
+      "licenses": [
+        {
+          "license": {
+            "id": "Apache-2.0"
+          }
+        }
+      ],
+      "name": "reproduce.py",
+      "type": "file"
+    },
+    {
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "d00390ee2493f8590ab7fe50f7930d7b4ca38a5a719d72f8295a8034cd4972ea"
+        }
+      ],
+      "licenses": [
+        {
+          "license": {
+            "id": "Apache-2.0"
+          }
+        }
+      ],
+      "name": "make_release_manifest.py",
+      "type": "file"
+    },
+    {
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "13bd69dfb2e7a867c755d14c07e217b92f91ea66ae2bd20f32623ceefd8f6f28"
+        }
+      ],
+      "licenses": [
+        {
+          "license": {
+            "id": "Apache-2.0"
+          }
+        }
+      ],
+      "name": "make_sbom.py",
+      "type": "file"
+    },
+    {
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "c2ba291ba26ba844b90d0533abb9c3fcc428083c7e654753a64812eb69a6513a"
+        }
+      ],
+      "licenses": [
+        {
+          "license": {
+            "id": "Apache-2.0"
+          }
+        }
+      ],
+      "name": "mcp/src/agent_controls_kit/__init__.py",
+      "type": "file"
+    },
+    {
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "99e121dccfe7861599edce63e1bac49a28766fd2c668bfe2609c4e17b6833090"
+        }
+      ],
+      "licenses": [
+        {
+          "license": {
+            "id": "Apache-2.0"
+          }
+        }
+      ],
+      "name": "mcp/src/agent_controls_kit/__main__.py",
+      "type": "file"
+    },
+    {
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "3841db5c48f9427e33c360d0c48dcf7eca09aa71a0aed9d6242d738b7bbca1d4"
+        }
+      ],
+      "licenses": [
+        {
+          "license": {
+            "id": "Apache-2.0"
+          }
+        }
+      ],
+      "name": "mcp/src/agent_controls_kit/agent_controls.py",
+      "type": "file"
+    },
+    {
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "cc016f344505b2e1803423319ee790c11f224ced2215242b65cbb56e6c70c5e2"
+        }
+      ],
+      "licenses": [
+        {
+          "license": {
+            "id": "Apache-2.0"
+          }
+        }
+      ],
+      "name": "mcp/src/agent_controls_kit/anchor_service.py",
+      "type": "file"
+    },
+    {
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "8501c2e2764cd88e4ac68ba00d3504f53b646a3117ddde79dcb6fa029a89f2b9"
+        }
+      ],
+      "licenses": [
+        {
+          "license": {
+            "id": "Apache-2.0"
+          }
+        }
+      ],
+      "name": "mcp/src/agent_controls_kit/execution_service.py",
+      "type": "file"
+    },
+    {
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "a0e356b7ee84acc07fd7c094ff5a3e3b0fd7ddf9564a2c456c6ea756bafe9da4"
+        }
+      ],
+      "licenses": [
+        {
+          "license": {
+            "id": "Apache-2.0"
+          }
+        }
+      ],
+      "name": "mcp/src/agent_controls_kit/sandbox_pilot.py",
+      "type": "file"
+    },
+    {
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "264dc946661cf983ed95d5a7b5dd678e1e85ecdcc751747c408453d271a559f9"
+        }
+      ],
+      "licenses": [
+        {
+          "license": {
+            "id": "Apache-2.0"
+          }
+        }
+      ],
+      "name": "mcp/src/agent_controls_kit/server.py",
+      "type": "file"
+    },
+    {
+      "name": "PyNaCl>=1.5",
+      "properties": [
+        {
+          "name": "extra",
+          "value": "crypto"
+        },
+        {
+          "name": "vendored",
+          "value": "false"
+        }
+      ],
+      "scope": "optional",
+      "type": "library"
+    }
+  ],
+  "metadata": {
+    "component": {
+      "licenses": [
+        {
+          "license": {
+            "id": "Apache-2.0"
+          }
+        }
+      ],
+      "name": "agent-controls-kit",
+      "properties": [
+        {
+          "name": "required-dependencies",
+          "value": "none"
+        },
+        {
+          "name": "runtime",
+          "value": "python >=3.10"
+        },
+        {
+          "name": "author",
+          "value": "Johnathon Lewis Vasquez-Berg"
+        }
+      ],
+      "type": "application",
+      "version": "0.3.6"
+    }
+  },
+  "specVersion": "1.5",
+  "version": 1
+}

@@ -1,13 +1,20 @@
 # Agent Controls Kit
 
-Version 0.3.4. AI collaboration review history (Dec 2026), precisely:
-ChatGPT read the published commits and source in its passes. Claude
-could not fetch the repository in passes 1-3 (rate-limited) and reviewed
-the authors' descriptions of each version; in its fourth and final pass
-it read the README and file list. The Claude thread is closed at four
-passes; the ChatGPT review loop is continuing. Neither review is
-independent human assurance. See REVIEWS.md for pass-by-pass verdicts
-and INDEPENDENT_REVIEW.md for the remaining adoption gate.
+Version 0.3.6, published December 19, 2026 at the author's direction
+so human reviewers can download, reproduce, and use it themselves.
+AI collaboration review history (Dec 2026), precisely: ChatGPT read
+the published commits and source across its passes and closed pass 8
+at 97/100 provisional (A, advanced qualification), based on the
+reported v0.3.6 state. Gemini closed pass 4 at 96/100 provisional
+(A, release-ready reference kit pending external reality). Both said
+the private-verification ceiling was reached and the last points are
+external: independent audit, human download and reproduction, human
+red team, and a capped real-rail pilot. Claude could not fetch the
+repository in passes 1-3 (rate-limited) and reviewed the authors'
+descriptions; in its fourth and final pass it read the README and
+file list. The Claude thread is closed at four passes. No A100 is
+claimed, and no AI review is independent human assurance. See
+REVIEWS.md and INDEPENDENT_REVIEW.md.
 
 A small, dependency-free reference implementation of the controls an AI
 agent should operate under before it is allowed to move money.
@@ -324,3 +331,102 @@ below and in INDEPENDENT_REVIEW.md.
 Still external, not claimed: independent human security review, a real
 sandbox-rail pilot reported by non-authors over weeks, HSM/KMS custody,
 and a restricted live pilot. See INDEPENDENT_REVIEW.md.
+
+## v0.3.5 hardening (ChatGPT pass 6 + Gemini passes 1-2)
+
+ChatGPT's sixth pass rated v0.3.4 (commit `5545783c`) 92/100, A-,
+strong reference, with three findings. Gemini's first pass rated
+82/100 (strong architecture, not yet A-; it had not read the diff and
+noted a simulated pilot cannot price real-rail ambiguity); its second
+pass rated 88/100 with the local fixes below, strong pre-pilot, below
+ChatGPT until external eyes and a real rail. This build closes the
+code-addressable findings and is included in the published v0.3.6.
+
+- **Anchor history integrity.** Cross-process file lock held across the
+  complete read/check/append sequence; sequence numbers validated
+  1..n with no gaps; a separately retained signed latest checkpoint
+  (own file, own retention) binds the history tail, so tail deletion
+  or truncation to an earlier valid prefix is detected and appending
+  onto a truncated history is refused.
+- **Atomic execution claiming.** Submission claiming is a
+  compare-and-set inside the durable state lock with a claim lease:
+  exactly one concurrent caller touches the provider, others get
+  in-progress; a terminated claim blocks recovery until lease expiry,
+  then recovers with the same provider idempotency key; provider
+  exceptions mark the claim uncertain, never assumed failed.
+- **Reservation TTL / reaper.** Authorized reservations can expire
+  after a TTL, freeing budget; submitted or submission-started
+  reservations are never reaped (slow-rail pin), and a reaped
+  idempotency key can never be reused.
+- **Canonical approval digest.** `render_approval_digest()` renders the
+  exact bound payload (NFC-normalized, canonical Decimal, JSON-escaped
+  so newline spoofing cannot forge a digest line) with a grouped
+  sha256 digest for human comparison against payload drift and
+  approval fatigue.
+- **Rail finality.** Confirmations bind finality
+  (provisional/final/returned): settled is provisional until the rail
+  says final, reversal binds returned, final-to-provisional downgrade
+  is refused, `final_spent` counts only rail-final settlement, and
+  reconciliation names finality mismatches. Chargebacks, ACH returns,
+  reorgs, and partial settlement surface as named breaks, not silent
+  balance changes.
+- **Clock-skew tolerance.** Approval, confirmation, anchor, and
+  provider-event freshness accept a configured skew window
+  (default 300s; matrix-tested at +/-120s).
+- **Quorum + MCP schema strictness.** Collective approval must come
+  from a different approver than human approval. The MCP surface
+  refuses unknown fields, boolean approvals, extra approval fields,
+  and wrong container types before any handler runs.
+- **SBOM + manifest enforcement.** `make_sbom.py` generates a
+  CycloneDX-shaped SBOM.json (no required third-party dependencies;
+  optional PyNaCl declared). The release manifest pins the base
+  base commit and published state, carries a self-hash integrity
+  signature that `reproduce.py` verifies, and reproduction enforces
+  exact-commit, version, file-hash, and SBOM-freshness matches.
+- **Adversarial matrix.** `test_adversarial_matrix.py` asserts
+  Gemini's 10 cases: payload drift, stale replay, split-brain reserve
+  crash, reaper race vs slow rail, return after settled, clock skew
+  +/-120s, anchor contention, manifest/SBOM tamper refusal, MCP
+  poisoning, quorum/split-order cumulative window.
+
+Still external, not claimed: independent human security review, a real
+sandbox-rail pilot (shadow pilot) reported by non-authors over weeks,
+HSM/KMS key ceremony and custody, and a restricted live pilot.
+
+## v0.3.6 (published December 19, 2026)
+
+Gemini pass 3 rated the then-local state 92/100 (A-, reviewer-ready
+RC) and pass 4 closed at 96/100 provisional. ChatGPT pass 7 reported
+96/100 and pass 8 closed at 97/100 provisional (A, advanced
+qualification), based on the reported state. No A100 is claimed.
+Published at the author's direction so human reviewers can download
+and use it themselves; that human reproduction is the proof path.
+A validated v0.3.5 snapshot was preserved before these changes.
+
+- **Clean-room onboarding dry-run** (`clean_room_dryrun.py`): fresh
+  temp copy, minimal environment, follows only shipped docs —
+  quickstart examples, `reproduce.py`, authorize/kill, and break-it
+  checks (duplicate/cap refused, tamper breaks chain, kill stops all).
+- **Signer custody drill** (`controls_v036.py`): seeds live only in
+  the signer; the agent/MCP facade exposes public keys and
+  role-gated signing only — compromised agent cannot read seeds, mint
+  unheld roles, forge a quorum (distinct approvers), or sign after
+  revocation; rotation revokes old and verifies new.
+- **Human-gate red team**: lookalike/homoglyph payees, near-miss
+  payees, decimal-shift amounts, injected/mismatched summaries —
+  100% catch rate on the harness cases, exact matches pass.
+- **Sub-agent fan-out**: one shared budget pool, FX conversion to
+  base, per-agent and per-asset caps, atomic reservations — no
+  budget fragmentation across sub-agents or currencies.
+- **Fee/tax purpose tolerance**: delta allowed only when fully
+  itemized as fee+tax within tolerance; unexplained delta refused.
+- **Signed release attestation + incident bundle**: Ed25519-signed
+  file-hash attestation; deterministic incident bundle (audit, key
+  states, anchor export) with replay recomputing spent/committed.
+- **Endurance** (`endurance.py`): restarts preserve state/audit/kill,
+  interrupted tmp writes ignored, concurrent fan-out never
+  overspends, clock-expiry enforced, storage failure surfaces loudly.
+
+Still external, not claimed: independent verification of an exact
+commit, a real provider sandbox, HSM/KMS custody/deployment, a
+restricted live pilot, and final evidence review.

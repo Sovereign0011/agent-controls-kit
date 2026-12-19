@@ -31,7 +31,7 @@ not HSM/KMS custody, and not independent assurance.
 - PASS agent check_spend previews
 - PASS agent authorize commits budget, executes nothing
 - PASS execution-service process submitted authorized proposal
-- PASS anchor-service process signed + history verified — 1 anchors, monotonic, chain intact
+- PASS anchor-service process signed + history verified — 1 anchors, seq valid, monotonic, chain intact, checkpoint matches history tail
 - PASS agent reconcile vs signed anchor: zero unexplained
 - PASS agent anchorless reconcile refused
 - PASS agent audit chain valid, no anchor handed back

@@ -46,6 +46,7 @@ the server (never by the agent calling the tools):
 - AGENT_CONTROLS_PAYEE_ALLOWLIST (comma-separated)
 - AGENT_CONTROLS_FIRST_TIME_PAYEE_ESCALATION (1/true)
 - AGENT_CONTROLS_CURRENCY / AGENT_CONTROLS_ACCOUNT_ID
+- AGENT_CONTROLS_RESERVATION_TTL_SECONDS / AGENT_CONTROLS_CLOCK_SKEW_SECONDS
 - AGENT_CONTROLS_ANCHOR_REGISTRY (JSON source_id -> {key_ids, schemes,
   deployment_id}); AGENT_CONTROLS_ANCHOR_KEYS (JSON key_id -> HMAC key);
   AGENT_CONTROLS_ANCHOR_PUBLIC_KEYS (JSON source_id -> Ed25519 hex);
@@ -64,12 +65,12 @@ from .agent_controls import AgentAuthorization, Approval
 
 PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
 SERVER_NAME = "agent-controls"
-SERVER_VERSION = "0.3.4"
+SERVER_VERSION = "0.3.6"
 
 APPROVAL_SCHEMA = {
     "type": "array",
     "description": "Signed approval records (HMAC or Ed25519). Booleans never count.",
-    "items": {"type": "object", "properties": {
+    "items": {"type": "object", "additionalProperties": False, "properties": {
         "approver_id": {"type": "string"}, "role": {"type": "string"},
         "amount": {"type": "string"}, "payee": {"type": "string"},
         "purpose": {"type": "string"}, "issued_at": {"type": "number"},
@@ -91,17 +92,17 @@ SPEND_PROPS = {
 TOOLS = [
     {"name": "check_spend",
      "description": "Preview whether a proposed spend would be allowed, under exactly the same rules as authorize (signed approvals, payee, caps, velocity, allowlist). Records nothing, spends nothing, consumes no approval.",
-     "inputSchema": {"type": "object", "properties": {
+     "inputSchema": {"type": "object", "additionalProperties": False, "properties": {
          "idempotency_key": {"type": "string"}, **SPEND_PROPS},
          "required": ["amount", "purpose"]}},
     {"name": "authorize",
      "description": "Decide a proposed spend and record it. Allowed means state authorized and budget committed; it is not execution or settlement. Duplicate idempotency keys and replayed approvals are refused.",
-     "inputSchema": {"type": "object", "properties": {
+     "inputSchema": {"type": "object", "additionalProperties": False, "properties": {
          "idempotency_key": {"type": "string"}, **SPEND_PROPS},
          "required": ["idempotency_key", "amount", "purpose"]}},
     {"name": "reconcile",
      "description": "Reconcile the journal against external statement rows; every break is named, zero unexplained means exact agreement. A signed anchor from a registered anchor source is required; unsigned self-anchors are refused.",
-     "inputSchema": {"type": "object", "properties": {
+     "inputSchema": {"type": "object", "additionalProperties": False, "properties": {
          "statement": {"type": "array", "items": {"type": "object"}},
          "anchor": {"type": "object"},
          "expected_count": {"type": "integer"},
@@ -109,7 +110,7 @@ TOOLS = [
          "required": ["statement", "anchor"]}},
     {"name": "audit_log",
      "description": "Read the append-only hash-chained audit log, verify the chain, and report committed, settled, remaining budget, and recorded toll.",
-     "inputSchema": {"type": "object", "properties": {
+     "inputSchema": {"type": "object", "additionalProperties": False, "properties": {
          "anchor": {"type": "object"}}}},
 ]
 
@@ -152,6 +153,10 @@ def authorization_from_env(env=None) -> AgentAuthorization:
             if env.get("AGENT_CONTROLS_PAYEE_ALLOWLIST") else None),
         first_time_payee_escalation=env.get(
             "AGENT_CONTROLS_FIRST_TIME_PAYEE_ESCALATION", "").lower() in ("1", "true", "yes"),
+        reservation_ttl_seconds=(float(env["AGENT_CONTROLS_RESERVATION_TTL_SECONDS"])
+            if env.get("AGENT_CONTROLS_RESERVATION_TTL_SECONDS") else None),
+        clock_skew_seconds=float(env.get(
+            "AGENT_CONTROLS_CLOCK_SKEW_SECONDS", "300")),
         anchor_registry=_json("AGENT_CONTROLS_ANCHOR_REGISTRY"),
         anchor_keys=({k: v.encode() for k, v in
                       (_json("AGENT_CONTROLS_ANCHOR_KEYS") or {}).items()}
@@ -171,6 +176,47 @@ class AgentControlsServer:
         self.auth = authorization
 
     # -- tools -------------------------------------------------------------
+
+    ALLOWED_ARGS = {
+        "check_spend": {"idempotency_key", "amount", "purpose", "payee",
+                        "approvals"},
+        "authorize": {"idempotency_key", "amount", "purpose", "payee",
+                      "approvals"},
+        "reconcile": {"statement", "anchor", "expected_count",
+                      "expected_total"},
+        "audit_log": {"anchor"},
+    }
+    APPROVAL_FIELDS = {"approver_id", "role", "amount", "payee", "purpose",
+                       "issued_at", "expires_at", "signature", "agent_id",
+                       "request_id", "scope", "key_id", "currency",
+                       "account_id", "scheme", "fingerprint"}
+
+    def _validate_args(self, name, args):
+        """Schema-poisoning guard: unknown fields, wrong container
+        types, and approval records with extra/missing fields are
+        refused before any handler runs. Booleans such as
+        human_approved are unknown fields, never approvals."""
+        if not isinstance(args, dict):
+            raise ValueError("arguments must be an object")
+        unknown = set(args) - self.ALLOWED_ARGS[name]
+        if unknown:
+            raise ValueError(f"unknown argument(s): {sorted(unknown)}")
+        approvals = args.get("approvals", [])
+        if not isinstance(approvals, list) or not all(
+                isinstance(a, dict) for a in approvals):
+            raise ValueError("approvals must be a list of signed records")
+        for a in approvals:
+            extra = set(a) - self.APPROVAL_FIELDS
+            if extra:
+                raise ValueError(f"unknown approval field(s): {sorted(extra)}")
+        if name in ("check_spend", "authorize"):
+            for field in ("purpose", "payee", "idempotency_key"):
+                if field in args and not isinstance(args[field], str):
+                    raise ValueError(f"{field} must be a string")
+            if isinstance(args.get("amount"), (dict, list, bool)):
+                raise ValueError("amount must be a decimal string/number")
+        if name == "reconcile" and not isinstance(args.get("statement"), list):
+            raise ValueError("statement must be a list")
 
     def _approvals(self, args):
         return [Approval(**a) for a in args.get("approvals", [])]
@@ -274,6 +320,7 @@ class AgentControlsServer:
         if name not in handlers:
             return self._tool_result(msg_id, {"error": f"unknown tool: {name}"}, True)
         try:
+            self._validate_args(name, args)
             payload = handlers[name](args)
         except (KeyError, TypeError, ValueError) as exc:
             return self._tool_result(

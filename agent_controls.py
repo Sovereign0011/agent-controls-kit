@@ -1,5 +1,17 @@
-"""Agent Controls Kit v0.3.4: dependency-free reference controls for AI
+"""Agent Controls Kit v0.3.5: dependency-free reference controls for AI
 agents that move money.
+
+Local unpublished build (Dec 19, 2026): ChatGPT pass 6 rated the
+published v0.3.4 commit 5545783c provisional 92/100 (A-, strong
+reference); Gemini rated it 82/100 without reading the diff. v0.3.5
+closes their code-addressable findings locally: anchor-history
+cross-process locking with seq validation and a separately retained
+signed latest checkpoint, atomic compare-and-set execution claiming,
+reservation TTL/reaper, canonical approval-digest rendering, rail
+finality (provisional/final/returned) bound in provider confirmations,
+configurable clock-skew tolerance, and SBOM generation. Independent
+human review, a real sandbox rail, and a restricted live pilot remain
+external gates; no A100/live rating is claimed.
 
 AI collaboration review, Dec 2026 (see REVIEWS.md for exactly what
 each reviewer read: ChatGPT read published commits/source; Claude
@@ -29,7 +41,7 @@ advances), fuller reconciliation, and cross-process file-locked storage.
 Moves no money. Decides and records.
 """
 from __future__ import annotations
-import fcntl, hashlib, hmac, json, os, threading, time, uuid
+import fcntl, hashlib, hmac, json, os, threading, time, unicodedata, uuid
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 
@@ -38,17 +50,38 @@ CENT = Decimal("0.01")
 ACTIVE_STATES = ("authorized", "submitted", "accepted", "settled",
                  "unknown_needs_reconciliation")
 EXECUTION_STATES = ("authorized", "submitted", "accepted", "settled",
-                    "reversed", "failed", "unknown_needs_reconciliation")
-# Legal forward transitions. Terminal: settled (may reverse), reversed, failed.
+                    "reversed", "failed", "unknown_needs_reconciliation",
+                    "expired")
+# Rail finality is distinct from execution state: a settled ACH credit
+# can still return, a card settlement can charge back, a chain transfer
+# can reorg. Confirmations bind finality in their signature.
+FINALITY_STATES = ("provisional", "final", "returned")
+FINALITY_BY_STATE = {
+    "authorized": {"provisional"},
+    "submitted": {"provisional"},
+    "accepted": {"provisional"},
+    "settled": {"provisional", "final"},
+    "reversed": {"returned"},
+    "failed": {"final"},
+    "unknown_needs_reconciliation": {"provisional"},
+    "expired": {"final"},
+}
+def default_finality(new_state):
+    return {"settled": "provisional", "reversed": "returned",
+            "failed": "final", "expired": "final"}.get(new_state,
+                                                       "provisional")
+# Legal forward transitions. Terminal: settled (may reverse, or upgrade
+# provisional->final finality), reversed, failed, expired (reaper only).
 TRANSITIONS = {
     "authorized": {"submitted", "failed", "unknown_needs_reconciliation"},
     "submitted": {"accepted", "failed", "unknown_needs_reconciliation"},
     "accepted": {"settled", "failed", "unknown_needs_reconciliation"},
-    "settled": {"reversed"},
+    "settled": {"settled", "reversed"},
     "unknown_needs_reconciliation": {"submitted", "accepted", "settled",
                                      "reversed", "failed"},
-    "reversed": set(), "failed": set(),
+    "reversed": set(), "failed": set(), "expired": set(),
 }
+DEFAULT_CLOCK_SKEW_SECONDS = 300
 
 def to_money(value) -> Decimal:
     if isinstance(value, bool): raise InvalidOperation("bool is not money")
@@ -72,6 +105,69 @@ def transaction_fingerprint(*, agent_id, request_id, amount, payee, purpose,
             "currency": currency, "account_id": account_id}
     return hashlib.sha256(json.dumps(body, sort_keys=True,
                                      separators=(",", ":")).encode()).hexdigest()
+
+def _canonical_text(value):
+    """NFC-normalize display text so visually identical payloads digest
+    identically, while control characters stay escaped in rendering."""
+    return unicodedata.normalize("NFC", str(value))
+
+def canonical_approval_payload(*, agent_id, request_id, amount, payee,
+                               purpose, scope="spend", currency="USD",
+                               account_id="", approver_id="", role="",
+                               issued_at=None, expires_at=None):
+    """The exact payload an approver UI must render. One canonical form:
+    NFC text, canonical Decimal amount, sorted keys. Any payload drift
+    (payee, amount, purpose, account, expiry) changes the digest."""
+    return {
+        "account_id": _canonical_text(account_id),
+        "agent_id": _canonical_text(agent_id),
+        "amount": str(to_money(amount)),
+        "approver_id": _canonical_text(approver_id),
+        "currency": _canonical_text(currency),
+        "expires_at": expires_at,
+        "issued_at": issued_at,
+        "payee": _canonical_text(payee),
+        "purpose": _canonical_text(purpose),
+        "request_id": _canonical_text(request_id),
+        "role": _canonical_text(role),
+        "scope": _canonical_text(scope),
+        "transaction_fingerprint": transaction_fingerprint(
+            agent_id=agent_id, request_id=request_id, amount=amount,
+            payee=payee, purpose=purpose, scope=scope, currency=currency,
+            account_id=account_id),
+    }
+
+def canonical_approval_digest(**kw):
+    payload = canonical_approval_payload(**kw)
+    return hashlib.sha256(json.dumps(
+        payload, sort_keys=True, separators=(",", ":"),
+        ensure_ascii=False).encode("utf-8")).hexdigest()
+
+def render_approval_digest(approval=None, **kw):
+    """Deterministic approver-UI rendering bound to the signed payload.
+
+    Accepts an Approval or the same fields as canonical_approval_payload.
+    Strings are JSON-escaped in the rendering, so a payee containing a
+    newline or terminal escape cannot spoof an extra UI line. The digest
+    line is grouped for human comparison; approving anything whose
+    rendered digest differs from the signed approval is payload drift.
+    """
+    if approval is not None:
+        kw = dict(agent_id=approval.agent_id, request_id=approval.request_id,
+                  amount=approval.amount, payee=approval.payee,
+                  purpose=approval.purpose, scope=approval.scope,
+                  currency=approval.currency, account_id=approval.account_id,
+                  approver_id=approval.approver_id, role=approval.role,
+                  issued_at=approval.issued_at,
+                  expires_at=approval.expires_at)
+    payload = canonical_approval_payload(**kw)
+    digest = canonical_approval_digest(**kw)
+    grouped = "-".join(digest[i:i + 8] for i in range(0, 64, 8))
+    lines = ["APPROVAL PAYLOAD (canonical, digest-bound)"]
+    for key in sorted(payload):
+        lines.append(f"{key}: {json.dumps(payload[key], ensure_ascii=False)}")
+    lines.append(f"approval_digest: {grouped}")
+    return "\n".join(lines)
 
 # --- Ed25519 (RFC 8032) ------------------------------------------------------
 # Approver holds the private seed; the wrapper holds only the public key,
@@ -270,7 +366,8 @@ class Approval:
         self.scheme = "ed25519"
         self.signature = ed25519_sign(seed, self._msg()).hex(); return self
     def valid(self, key, *, amount, payee, purpose, now, agent_id="",
-              request_id="", public_key=None, currency="USD", account_id=""):
+              request_id="", public_key=None, currency="USD", account_id="",
+              clock_skew_seconds=DEFAULT_CLOCK_SKEW_SECONDS):
         # Strict canonical encoding: no uppercase/padded hex, canonical
         # decimal amount, exact signature length for the scheme.
         if self.scheme not in ("hmac-sha256", "ed25519"):
@@ -286,9 +383,9 @@ class Approval:
             return False, "approval amount non-canonical encoding"
         if self.currency != currency or self.account_id != account_id:
             return False, "approval does not bind this currency+account"
-        if self.issued_at > now + 300: return False, "approval issued in the future"
+        if self.issued_at > now + max(0, clock_skew_seconds): return False, "approval issued in the future"
         if self.expires_at <= self.issued_at: return False, "approval expiry not after issue"
-        if now > self.expires_at: return False, "approval expired"
+        if now > self.expires_at + max(0, clock_skew_seconds): return False, "approval expired"
         if Decimal(self.amount) != amount or self.payee != payee or self.purpose != purpose:
             return False, "approval does not bind this exact payee+amount+purpose"
         if agent_id and self.agent_id != agent_id:
@@ -365,15 +462,18 @@ class ProviderConfirmation:
     """Signed execution-state confirmation from a provider / execution
     service. This is the ONLY way execution state advances: the agent
     cannot certify its own outcome. Bound to request, amount, currency,
-    account, provider transaction id, and new state; nonce one-time."""
+    account, provider transaction id, new state, and rail finality
+    (provisional/final/returned); nonce one-time. Confirmation is not
+    finality: settled+provisional can still return or charge back."""
     provider_id: str; request_id: str; amount: str; currency: str
     account_id: str; provider_transaction_id: str; new_state: str
     nonce: str; issued_at: float; expires_at: float; signature: str = ""
     key_id: str = "default"; scheme: str = "hmac-sha256"; fee: str = ""
+    finality: str = "provisional"
     def body(self): return {k: getattr(self, k) for k in
         ("provider_id","request_id","amount","currency","account_id",
          "provider_transaction_id","new_state","nonce","issued_at",
-         "expires_at","key_id","scheme","fee")}
+         "expires_at","key_id","scheme","fee","finality")}
     def _msg(self): return json.dumps(self.body(), sort_keys=True,
                                       separators=(",", ":")).encode()
     def sign(self, key: bytes):
@@ -381,7 +481,8 @@ class ProviderConfirmation:
     def sign_ed25519(self, seed: bytes):
         self.scheme = "ed25519"
         self.signature = ed25519_sign(seed, self._msg()).hex(); return self
-    def valid(self, key, *, record, new_state, now, public_key=None):
+    def valid(self, key, *, record, new_state, now, public_key=None,
+              clock_skew_seconds=DEFAULT_CLOCK_SKEW_SECONDS):
         if self.scheme not in ("hmac-sha256", "ed25519"):
             return False, "confirmation scheme not allowed"
         if not _canonical_hex(self.signature, 128 if self.scheme == "ed25519" else 64):
@@ -393,11 +494,14 @@ class ProviderConfirmation:
                 return False, "confirmation fee non-canonical encoding"
         except Exception:
             return False, "confirmation amount non-canonical encoding"
-        if self.issued_at > now + 300: return False, "confirmation issued in the future"
+        if self.issued_at > now + max(0, clock_skew_seconds): return False, "confirmation issued in the future"
         if self.expires_at <= self.issued_at: return False, "confirmation expiry not after issue"
-        if now > self.expires_at: return False, "confirmation expired"
+        if now > self.expires_at + max(0, clock_skew_seconds): return False, "confirmation expired"
         if self.new_state != new_state:
             return False, "confirmation does not bind this state"
+        if self.finality not in FINALITY_BY_STATE.get(new_state, set()):
+            return False, (f"confirmation finality {self.finality!r} not "
+                           f"allowed for state {new_state}")
         if (self.amount != record["amount"] or self.currency != record.get("currency")
                 or self.account_id != record.get("account_id", "")):
             return False, "confirmation does not bind amount+currency+account"
@@ -416,21 +520,24 @@ class ProviderConfirmation:
 
 def _new_confirmation(*, provider_id, request_id, amount, currency, account_id,
                       provider_transaction_id, new_state, nonce, key_id,
-                      ttl_seconds, now, fee):
+                      ttl_seconds, now, fee, finality=None):
     now = time.time() if now is None else now
     return ProviderConfirmation(provider_id, request_id, str(to_money(amount)),
         currency, account_id, provider_transaction_id, new_state,
         nonce or uuid.uuid4().hex, now, now + ttl_seconds, key_id=key_id,
-        fee=str(to_money(fee)) if fee != "" else "")
+        fee=str(to_money(fee)) if fee != "" else "",
+        finality=finality or default_finality(new_state))
 
 def issue_provider_confirmation(key: bytes, **kw) -> ProviderConfirmation:
     kw.setdefault("nonce", None); kw.setdefault("key_id", "default")
     kw.setdefault("ttl_seconds", 900); kw.setdefault("now", None); kw.setdefault("fee", "")
+    kw.setdefault("finality", None)
     return _new_confirmation(**kw).sign(key)
 
 def issue_provider_confirmation_ed25519(seed: bytes, **kw) -> ProviderConfirmation:
     kw.setdefault("nonce", None); kw.setdefault("key_id", "default")
     kw.setdefault("ttl_seconds", 900); kw.setdefault("now", None); kw.setdefault("fee", "")
+    kw.setdefault("finality", None)
     return _new_confirmation(**kw).sign_ed25519(seed)
 
 @dataclass
@@ -458,7 +565,8 @@ class SignedAnchor:
     def sign_ed25519(self, seed: bytes):
         self.scheme = "ed25519"
         self.signature = ed25519_sign(seed, self._msg()).hex(); return self
-    def valid(self, key, *, now, public_key=None):
+    def valid(self, key, *, now, public_key=None,
+              clock_skew_seconds=DEFAULT_CLOCK_SKEW_SECONDS):
         if self.scheme not in ("hmac-sha256", "ed25519"):
             return False, "anchor scheme not allowed"
         if not _canonical_hex(self.signature, 128 if self.scheme == "ed25519" else 64):
@@ -467,9 +575,9 @@ class SignedAnchor:
             return False, "anchor head hash non-canonical encoding"
         if not isinstance(self.count, int) or self.count < 0:
             return False, "anchor count invalid"
-        if self.issued_at > now + 300: return False, "anchor issued in the future"
+        if self.issued_at > now + max(0, clock_skew_seconds): return False, "anchor issued in the future"
         if self.expires_at <= self.issued_at: return False, "anchor expiry not after issue"
-        if now > self.expires_at: return False, "anchor expired"
+        if now > self.expires_at + max(0, clock_skew_seconds): return False, "anchor expired"
         if self.scheme == "ed25519":
             if not public_key: return False, "no anchor public key registered"
             if not ed25519_verify(public_key, self._msg(), bytes.fromhex(self.signature)):
@@ -598,6 +706,8 @@ class AgentAuthorization:
     anchor_public_keys: dict | None = None   # source_id -> Ed25519 public key
     revoked_anchor_key_ids: frozenset = frozenset()
     unknown_resolution_timeout_seconds: float = 86400  # operator resolves unknown within this
+    reservation_ttl_seconds: float | None = None  # authorized-but-unsubmitted expiry
+    clock_skew_seconds: float = DEFAULT_CLOCK_SKEW_SECONDS
     toll_recorded: Decimal = Decimal("0"); toll_collected: Decimal = Decimal("0")
     killed: bool = False
     log: AuditLog = field(default_factory=AuditLog)
@@ -684,6 +794,14 @@ class AgentAuthorization:
         return sum((Decimal(r["amount"]) for r in self._keys.values()
                     if r["state"] == "settled"), Decimal("0"))
     @property
+    def final_spent(self):  # settled AND rail-final (not returnable)
+        return sum((Decimal(r["amount"]) for r in self._keys.values()
+                    if r["state"] == "settled"
+                    and r.get("finality") == "final"), Decimal("0"))
+    @property
+    def provisional_spent(self):  # settled but still returnable
+        return self.spent - self.final_spent
+    @property
     def committed(self):
         return sum((Decimal(r["amount"]) for r in self._keys.values()
                     if r["state"] in ACTIVE_STATES), Decimal("0"))
@@ -696,6 +814,53 @@ class AgentAuthorization:
                 if r["state"] == "authorized": r["state"] = "killed_pending"
             self.log.append("kill_switch", {"agent_id": self.agent_id, "reason": reason})
             return {"killed": True}
+        return self._mutate(_do)
+
+    def reap_expired_reservations(self, *, now=None):
+        """Expire authorized-but-unsubmitted reservations past their TTL,
+        freeing committed budget. Orphan reservations (agent died,
+        split-brain caller never submitted) must not lock budget forever.
+        Only 'authorized' reaps: anything submitted is provider truth,
+        never reaped locally. Returns reaped keys; each is audit-logged.
+        Retry storms after reaping hit duplicate refusal on the same
+        idempotency key, so a reaped key can never spend twice."""
+        now = time.time() if now is None else now
+        def _do():
+            reaped = []
+            for key, r in sorted(self._keys.items()):
+                exp = r.get("reservation_expires_at")
+                if (r["state"] == "authorized" and exp is not None
+                        and now > exp
+                        and not r.get("submission_started_at")):
+                    r["state"] = "expired"; r["finality"] = "final"
+                    r["state_ts"] = now
+                    self.log.append("reservation_expired",
+                        self._detail(key, Decimal(r["amount"]), r["purpose"],
+                                     r["payee"], "reservation TTL expired",
+                                     Decimal(r.get("toll", "0"))))
+                    reaped.append(key)
+            return {"reaped": reaped, "count": len(reaped)}
+        return self._mutate(_do)
+
+    def mark_submission_started(self, idempotency_key, *, now=None):
+        """Atomically pin an authorized reservation against the reaper
+        before the execution service touches a slow rail. If the TTL
+        already reaped it (or it was killed), submission must not start:
+        exactly one of reaper / submission-start wins."""
+        now = time.time() if now is None else now
+        def _do():
+            r = self._keys.get(idempotency_key)
+            if not r:
+                return {"allowed": False, "reason": "unknown idempotency key"}
+            if r["state"] != "authorized":
+                return {"allowed": False, "reason":
+                        f"cannot start submission from state {r['state']}"}
+            exp = r.get("reservation_expires_at")
+            if exp is not None and now > exp:
+                return {"allowed": False, "reason":
+                        "reservation TTL expired before submission started"}
+            r["submission_started_at"] = now
+            return {"allowed": True, "reason": "submission started"}
         return self._mutate(_do)
 
     def preview(self, *, amount, purpose, payee="", approvals=(),
@@ -730,6 +895,9 @@ class AgentAuthorization:
             self._keys[idempotency_key] = {"state": "reserved", "amount": str(amt),
                 "payee": payee, "purpose": purpose, "ts": now,
                 "currency": self.currency, "account_id": self.account_id,
+                "finality": "provisional",
+                "reservation_expires_at": (now + self.reservation_ttl_seconds
+                    if self.reservation_ttl_seconds else None),
                 "fingerprint": transaction_fingerprint(
                     agent_id=self.agent_id, request_id="", amount=amt,
                     payee=payee, purpose=purpose, currency=self.currency,
@@ -749,7 +917,9 @@ class AgentAuthorization:
             # execute=True from the agent surface authorizes only: state
             # advances solely on a signed provider confirmation.
             return {"allowed": True, "reason": "authorized", "toll": toll,
-                    "state": "authorized"}
+                    "state": "authorized", "finality": "provisional",
+                    "reservation_expires_at":
+                        self._keys[idempotency_key]["reservation_expires_at"]}
         return self._mutate(_do)
 
     def transition(self, idempotency_key, new_state, *, confirmation=None,
@@ -770,6 +940,11 @@ class AgentAuthorization:
             if new_state not in TRANSITIONS.get(r["state"], set()):
                 return {"allowed": False,
                         "reason": f"illegal transition {r['state']} -> {new_state}"}
+            if r["state"] == "settled" and new_state == "settled" and not (
+                    r.get("finality") == "provisional"
+                    and getattr(confirmation, "finality", None) == "final"):
+                return {"allowed": False, "reason":
+                    "settled self-transition only upgrades provisional->final finality"}
             c = confirmation
             if not isinstance(c, ProviderConfirmation):
                 return {"allowed": False, "reason":
@@ -814,9 +989,11 @@ class AgentAuthorization:
                 if isinstance(pub, str): pub = bytes.fromhex(pub)
             key = (self.provider_keys or {}).get(c.key_id)
             ok, why = c.valid(key, record=r, new_state=new_state, now=now,
-                              public_key=pub)
+                              public_key=pub,
+                              clock_skew_seconds=self.clock_skew_seconds)
             if not ok: return {"allowed": False, "reason": why}
             self._consumed_confirmation_nonces.add(c.nonce)
+            r["finality"] = c.finality
             r["provider_id"] = c.provider_transaction_id
             r["provider_identity"] = c.provider_id
             if c.fee: r["fee"] = c.fee
@@ -839,7 +1016,8 @@ class AgentAuthorization:
         self.log.append(f"execution_{new_state}",
                         self._detail(key, amount, r["purpose"], r["payee"], new_state, toll))
         r["state"] = new_state; r["state_ts"] = time.time()
-        return {"allowed": True, "reason": new_state, "toll": toll, "state": new_state}
+        return {"allowed": True, "reason": new_state, "toll": toll,
+                "state": new_state, "finality": r.get("finality")}
 
     def _detail(self, key, amount, purpose, payee, reason, toll):
         return {"agent_id": self.agent_id, "idempotency_key": key, "amount": str(amount),
@@ -888,11 +1066,17 @@ class AgentAuthorization:
         elif self.first_time_payee_escalation and payee and not seen_payee:
             need.append("human")  # first-time payee escalates at any amount
         if amount >= self.collective_approval_threshold: need.append("collective")
+        chosen = {}
         for role in need:
             if not payee: return f"{role} approval requires exact payee (purpose string alone insufficient)"
             match = [a for a in approvals if isinstance(a, Approval) and a.role == role]
             if not match: return f"{role} approval required at this threshold (signed record)"
             a = match[0]
+            if role == "collective" and "human" in chosen and \
+                    a.approver_id == chosen["human"].approver_id:
+                return ("collective approval must come from a different "
+                        "approver than human approval (quorum)")
+            chosen[role] = a
             if a.request_id in self._consumed_nonces:
                 return f"{role} approval already consumed (replay refused)"
             if self.approver_registry is not None:
@@ -909,7 +1093,8 @@ class AgentAuthorization:
             ok, why = a.valid(key, amount=amount, payee=payee, purpose=purpose,
                               now=now, agent_id=self.agent_id,
                               request_id=request_id, public_key=pub,
-                              currency=self.currency, account_id=self.account_id)
+                              currency=self.currency, account_id=self.account_id,
+                              clock_skew_seconds=self.clock_skew_seconds)
             if not ok: return f"{role} {why}"
         return None
 
@@ -946,12 +1131,13 @@ class AgentAuthorization:
             pub = self.anchor_public_keys.get(a.source_id)
             if isinstance(pub, str): pub = bytes.fromhex(pub)
         key = (self.anchor_keys or {}).get(a.key_id)
-        return a.valid(key, now=now, public_key=pub)
+        return a.valid(key, now=now, public_key=pub,
+                       clock_skew_seconds=self.clock_skew_seconds)
 
     def reconcile(self, statement, *, anchor=None, period_start=None,
                   period_end=None, expected_count=None, expected_total=None):
         """Fuller reconciliation. Statement rows: {idempotency_key, amount,
-        currency?, account_id?, provider_id?, state?, fee?,
+        currency?, account_id?, provider_id?, state?, finality?, fee?,
         settled_amount?}. Named breaks; zero unexplained = exact agreement.
         An external anchor, when provided, is enforced."""
         with self._lock:
@@ -978,6 +1164,10 @@ class AgentAuthorization:
                         "journal": r.get("currency"), "statement": s["currency"]}); ok = False
                 if s.get("account_id") and r.get("account_id") and s["account_id"] != r["account_id"]:
                     breaks.append({"key": k, "break": "account mismatch"}); ok = False
+                if s.get("finality") and s["finality"] != r.get("finality"):
+                    breaks.append({"key": k, "break": "finality mismatch",
+                        "journal": r.get("finality"),
+                        "statement": s["finality"]}); ok = False
                 if s.get("state") and s["state"] != r["state"]:
                     breaks.append({"key": k, "break": "settlement state mismatch",
                         "journal": r["state"], "statement": s["state"]}); ok = False

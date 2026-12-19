@@ -8,14 +8,24 @@ and emits a SignedAnchor record. Reconciliation trusts only anchors
 signed here (or by another operator-registered anchor source) -- never
 an unsigned export the agent read from its own audit log.
 
-Durable anchoring (v0.3.3): with ``history_path`` set, every anchor is
-appended to an append-only, hash-chained anchor history (JSON lines,
-fsynced). Count is monotonic: an anchor whose count is below the last
-recorded count is a rollback and is refused; the same count with a
-different head hash is a fork/rollback and is refused; the same count
-and head is idempotent (the existing record is returned, nothing is
-appended). Each history record chains to the previous record's hash,
-so deleting or rewriting history breaks verification.
+Durable anchoring (v0.3.3, hardened v0.3.5): with ``history_path``
+set, every anchor is appended to an append-only, hash-chained anchor
+history (JSON lines, fsynced) under a cross-process file lock held
+across the complete read/check/append/checkpoint sequence, so two
+anchor processes cannot interleave a rollback or fork. Sequence
+numbers are validated (seq == position, no gaps). Count is monotonic:
+below the last recorded count is a rollback and is refused; same count
+with a different head is a fork and is refused; same count and head is
+idempotent. Each record chains to the previous record hash.
+
+Separately retained latest checkpoint (v0.3.5): after every append the
+service writes a signed checkpoint (seq, count, head, record hash) to
+``checkpoint_path`` (default: history_path + ".checkpoint.json") --
+retain that file on independent storage from the history. A history
+truncated to an earlier valid prefix (tail deletion / prefix rollback)
+no longer matches the checkpoint and verification fails; appending
+onto a truncated history is refused. A nonempty history with no
+checkpoint fails closed.
 
 Asymmetric signing is the default: Ed25519 (service holds the seed,
 verifiers hold only the public key). HMAC is symmetric -- whoever holds
@@ -32,18 +42,21 @@ CLI (operator-run, e.g. on a schedule):
   ANCHOR_KEY_ID=anchor-2026 ANCHOR_ED25519_SEED_HEX=... \
   ANCHOR_STORE_PATH=/path/store.json ANCHOR_OUT_PATH=/path/anchor.json \
   ANCHOR_HISTORY_PATH=/path/anchor-history.jsonl \
+  ANCHOR_CHECKPOINT_PATH=/independent/anchor-checkpoint.json \
   python3 anchor_service.py
 """
 from __future__ import annotations
-import hashlib, json, os, time
+import fcntl, hashlib, hmac, json, os, time
 from dataclasses import asdict
 try:
     from agent_controls import (GENESIS_HASH, ed25519_public_key,
+                                ed25519_sign, ed25519_verify,
                                 issue_signed_anchor,
                                 issue_signed_anchor_ed25519,
                                 signed_anchor_from_dict)
 except ImportError:  # package copy
     from .agent_controls import (GENESIS_HASH, ed25519_public_key,
+                                 ed25519_sign, ed25519_verify,
                                  issue_signed_anchor,
                                  issue_signed_anchor_ed25519,
                                  signed_anchor_from_dict)
@@ -66,7 +79,7 @@ class AnchorService:
 
     def __init__(self, *, source_id, signing_key=None, ed25519_seed=None,
                  key_id="default", deployment_id="", ttl_seconds=3600,
-                 history_path=None):
+                 history_path=None, checkpoint_path=None):
         if not signing_key and not ed25519_seed:
             raise ValueError("anchor service needs its own signing credential")
         self.source_id = source_id
@@ -76,6 +89,8 @@ class AnchorService:
         self.deployment_id = deployment_id
         self.ttl_seconds = ttl_seconds
         self.history_path = history_path
+        self.checkpoint_path = checkpoint_path or (
+            history_path + ".checkpoint.json" if history_path else None)
 
     @property
     def scheme(self):
@@ -90,7 +105,19 @@ class AnchorService:
         return issue_signed_anchor(self.signing_key, **kw)
 
     # -- durable append-only anchor history --------------------------------
-    def read_history(self):
+    def _history_lock(self):
+        """Cross-process lock held across read/check/append/checkpoint."""
+        path = self.history_path
+        class _FL:
+            def __enter__(s):
+                s.f = open(path + ".lock", "a+") if path else None
+                if s.f: fcntl.flock(s.f, fcntl.LOCK_EX)
+                return s
+            def __exit__(s, *a):
+                if s.f: fcntl.flock(s.f, fcntl.LOCK_UN); s.f.close()
+        return _FL()
+
+    def _read_history_unlocked(self):
         if not self.history_path or not os.path.exists(self.history_path):
             return []
         records = []
@@ -101,41 +128,150 @@ class AnchorService:
                     records.append(json.loads(line))
         return records
 
-    def append_history(self, anchor):
-        """Append a signed anchor with monotonic enforcement. Returns
-        (record, appended). Raises AnchorRollbackRefused on rollback or
-        same-count/different-head fork."""
-        anchor_dict = asdict(anchor) if not isinstance(anchor, dict) else anchor
-        history = self.read_history()
-        if history:
-            last = history[-1]["anchor"]
-            if anchor_dict["count"] < last["count"]:
-                raise AnchorRollbackRefused(
-                    f"anchor rollback refused: count {anchor_dict['count']} "
-                    f"below recorded {last['count']}")
-            if anchor_dict["count"] == last["count"]:
-                if anchor_dict["head_hash"] != last["head_hash"]:
-                    raise AnchorRollbackRefused(
-                        "anchor fork refused: same count, different head")
-                return history[-1], False  # idempotent, already recorded
-        prev = history[-1]["record_hash"] if history else GENESIS_HASH
-        record = {"seq": len(history) + 1, "prev_record_hash": prev,
-                  "anchor": anchor_dict,
-                  "record_hash": _record_hash(prev, anchor_dict)}
-        if self.history_path:
-            with open(self.history_path, "a") as f:
-                f.write(json.dumps(record, sort_keys=True) + "\n")
-                f.flush(); os.fsync(f.fileno())
-        return record, True
+    def read_history(self):
+        with self._history_lock():
+            return self._read_history_unlocked()
 
-    def verify_history(self, *, now=None):
-        """(ok, reason): hash chain intact, counts strictly monotonic,
-        every anchor signature valid under this service's credential."""
-        history = self.read_history()
+    # -- separately retained signed latest checkpoint ----------------------
+    def _checkpoint_body(self, record):
+        anchor = record["anchor"]
+        return {"source_id": self.source_id,
+                "deployment_id": self.deployment_id,
+                "key_id": self.key_id, "scheme": self.scheme,
+                "seq": record["seq"], "count": anchor["count"],
+                "head_hash": anchor["head_hash"],
+                "record_hash": record["record_hash"],
+                "prev_record_hash": record["prev_record_hash"]}
+
+    def _sign_checkpoint(self, body):
+        msg = json.dumps(body, sort_keys=True,
+                         separators=(",", ":")).encode()
+        if self.ed25519_seed:
+            return ed25519_sign(self.ed25519_seed, msg).hex()
+        return hmac.new(self.signing_key, msg, hashlib.sha256).hexdigest()
+
+    def _checkpoint_signature_ok(self, checkpoint):
+        body = {k: checkpoint.get(k) for k in
+                ("source_id", "deployment_id", "key_id", "scheme", "seq",
+                 "count", "head_hash", "record_hash", "prev_record_hash")}
+        msg = json.dumps(body, sort_keys=True,
+                         separators=(",", ":")).encode()
+        sig = checkpoint.get("signature", "")
+        if body["scheme"] == "ed25519":
+            if not self.ed25519_seed:
+                return False
+            try:
+                return ed25519_verify(ed25519_public_key(self.ed25519_seed),
+                                      msg, bytes.fromhex(sig))
+            except ValueError:
+                return False
+        if not self.signing_key:
+            return False
+        expect = hmac.new(self.signing_key, msg, hashlib.sha256).hexdigest()
+        return hmac.compare_digest(expect, sig)
+
+    def _read_checkpoint_unlocked(self):
+        if not self.checkpoint_path or not os.path.exists(self.checkpoint_path):
+            return None
+        with open(self.checkpoint_path) as f:
+            return json.load(f)
+
+    def read_checkpoint(self):
+        with self._history_lock():
+            return self._read_checkpoint_unlocked()
+
+    def _write_checkpoint_unlocked(self, record):
+        if not self.checkpoint_path:
+            return None
+        body = self._checkpoint_body(record)
+        checkpoint = dict(body, signature=self._sign_checkpoint(body),
+                          checkpointed_at=time.time())
+        tmp = self.checkpoint_path + f".tmp{os.getpid()}"
+        with open(tmp, "w") as f:
+            json.dump(checkpoint, f, sort_keys=True)
+            f.flush(); os.fsync(f.fileno())
+        os.replace(tmp, self.checkpoint_path)
+        dfd = os.open(os.path.dirname(os.path.abspath(self.checkpoint_path)),
+                      os.O_DIRECTORY)
+        try: os.fsync(dfd)
+        finally: os.close(dfd)
+        return checkpoint
+
+    def _check_checkpoint_unlocked(self, history):
+        """(ok, reason). Checkpoint must match the history tail exactly:
+        a truncated prefix, a deleted tail, or a missing checkpoint
+        over nonempty history all fail closed."""
+        if not self.history_path:
+            return True, "no durable history configured"
+        checkpoint = self._read_checkpoint_unlocked()
+        if not history:
+            if checkpoint is not None:
+                return False, ("anchor checkpoint present but history empty "
+                               "(history deleted / prefix rollback)")
+            return True, "empty history, no checkpoint yet"
+        if checkpoint is None:
+            return False, ("anchor checkpoint missing over nonempty history "
+                           "(fail closed; retain checkpoint independently)")
+        if not self._checkpoint_signature_ok(checkpoint):
+            return False, "anchor checkpoint signature invalid"
+        if (checkpoint.get("source_id") != self.source_id
+                or checkpoint.get("deployment_id") != self.deployment_id
+                or checkpoint.get("key_id") != self.key_id
+                or checkpoint.get("scheme") != self.scheme):
+            return False, "anchor checkpoint identity mismatch"
+        last = history[-1]
+        if (checkpoint.get("seq") != last.get("seq")
+                or checkpoint.get("count") != last["anchor"]["count"]
+                or checkpoint.get("head_hash") != last["anchor"]["head_hash"]
+                or checkpoint.get("record_hash") != last.get("record_hash")):
+            return False, ("anchor history tail does not match separately "
+                           "retained checkpoint (tail deletion / prefix "
+                           "rollback detected)")
+        return True, "checkpoint matches history tail"
+
+    def append_history(self, anchor):
+        """Append a signed anchor with monotonic enforcement under the
+        cross-process lock. Returns (record, appended). Raises
+        AnchorRollbackRefused on rollback, fork, or a history that no
+        longer matches its separately retained checkpoint."""
+        anchor_dict = asdict(anchor) if not isinstance(anchor, dict) else anchor
+        with self._history_lock():
+            history = self._read_history_unlocked()
+            ok, why = self._verify_unlocked(history, full_signatures=False)
+            if not ok:
+                raise AnchorRollbackRefused(
+                    f"refusing to append onto unverifiable history: {why}")
+            if history:
+                last = history[-1]["anchor"]
+                if anchor_dict["count"] < last["count"]:
+                    raise AnchorRollbackRefused(
+                        f"anchor rollback refused: count {anchor_dict['count']} "
+                        f"below recorded {last['count']}")
+                if anchor_dict["count"] == last["count"]:
+                    if anchor_dict["head_hash"] != last["head_hash"]:
+                        raise AnchorRollbackRefused(
+                            "anchor fork refused: same count, different head")
+                    return history[-1], False  # idempotent, already recorded
+            prev = history[-1]["record_hash"] if history else GENESIS_HASH
+            record = {"seq": len(history) + 1, "prev_record_hash": prev,
+                      "anchor": anchor_dict,
+                      "record_hash": _record_hash(prev, anchor_dict)}
+            if self.history_path:
+                with open(self.history_path, "a") as f:
+                    f.write(json.dumps(record, sort_keys=True) + "\n")
+                    f.flush(); os.fsync(f.fileno())
+                self._write_checkpoint_unlocked(record)
+            return record, True
+
+    def _verify_unlocked(self, history, *, full_signatures=True):
         prev, last_count = GENESIS_HASH, -1
         pub = (ed25519_public_key(self.ed25519_seed)
                if self.ed25519_seed else None)
-        for record in history:
+        for index, record in enumerate(history):
+            if record.get("seq") != index + 1:
+                return False, (f"anchor history seq invalid at position "
+                               f"{index + 1}: seq={record.get('seq')!r} "
+                               f"(gap, duplication, or reordering)")
             if record.get("prev_record_hash") != prev:
                 return False, "anchor history chain broken (record removed?)"
             if record.get("record_hash") != _record_hash(prev, record["anchor"]):
@@ -146,14 +282,27 @@ class AnchorService:
             if anchor.count <= last_count:
                 return False, "anchor history count not monotonic (rollback)"
             last_count = anchor.count
-            # Signature check independent of TTL: verify against a time
-            # inside the anchor's own validity window.
-            ok, why = anchor.valid(self.signing_key, now=anchor.issued_at,
-                                   public_key=pub)
-            if not ok:
-                return False, f"anchor history signature invalid: {why}"
+            # Append path verifies chain/seq/checkpoint + tail signature
+            # only (record hashes + signed checkpoint bind the prefix);
+            # verify_history() checks every signature.
+            if full_signatures or index == len(history) - 1:
+                ok, why = anchor.valid(self.signing_key,
+                                       now=anchor.issued_at, public_key=pub)
+                if not ok:
+                    return False, f"anchor history signature invalid: {why}"
             prev = record["record_hash"]
-        return True, f"{len(history)} anchors, monotonic, chain intact"
+        ok, why = self._check_checkpoint_unlocked(history)
+        if not ok:
+            return False, why
+        return True, (f"{len(history)} anchors, seq valid, monotonic, "
+                      f"chain intact, {why}")
+
+    def verify_history(self, *, now=None):
+        """(ok, reason): seq valid, hash chain intact, counts strictly
+        monotonic, every anchor signature valid, and the tail matches
+        the separately retained signed checkpoint."""
+        with self._history_lock():
+            return self._verify_unlocked(self._read_history_unlocked())
 
     def anchor_for_log(self, log, *, now=None):
         snap = log.export_anchor()  # unsigned snapshot; we sign it here
@@ -200,7 +349,8 @@ def main(env=None):
         key_id=env.get("ANCHOR_KEY_ID", "default"),
         deployment_id=env.get("ANCHOR_DEPLOYMENT_ID", ""),
         ttl_seconds=int(env.get("ANCHOR_TTL_SECONDS", "3600")),
-        history_path=env.get("ANCHOR_HISTORY_PATH") or None)
+        history_path=env.get("ANCHOR_HISTORY_PATH") or None,
+        checkpoint_path=env.get("ANCHOR_CHECKPOINT_PATH") or None)
     anchor = svc.write_anchor_file(env["ANCHOR_STORE_PATH"],
                                    env["ANCHOR_OUT_PATH"])
     ok, why = svc.verify_history()

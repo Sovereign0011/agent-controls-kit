@@ -131,13 +131,12 @@ def main():
         check("authorize refuses a purpose outside the lock",
               refused["allowed"] is False and "purpose" in refused["reason"])
 
-        needs_human = payload(call_tool(proc, 6, "authorize", {
+        needs_human = call_tool(proc, 6, "authorize", {
             "idempotency_key": "invoice-003", "amount": 750,
             "purpose": "operations", "payee": "vendor",
-            "human_approved": True}))
-        check("boolean approval refused above threshold",
-              needs_human["allowed"] is False
-              and "human approval" in needs_human["reason"])
+            "human_approved": True})
+        check("boolean approval refused as schema poisoning",
+              needs_human["isError"] is True)
         preview_signed = payload(call_tool(proc, 60, "check_spend", {
             "idempotency_key": "invoice-004a", "amount": 750,
             "purpose": "operations", "payee": "vendor",
