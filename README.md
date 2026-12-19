@@ -1,5 +1,7 @@
 # Agent Controls Kit
 
+Version 0.2.0. Hardened from independent AI collaboration review (ChatGPT + Claude, Dec 2026).
+
 A small, dependency-free reference implementation of the controls an AI
 agent should operate under before it is allowed to move money.
 
@@ -79,3 +81,32 @@ and a record that proves what was authorized. It is published small and
 readable on purpose, so any builder can run it, test it, and build on it.
 
 Author: Johnathon Lewis Vasquez-Berg.
+
+## v0.2.0 hardening
+
+- **Signed identity-bound approvals.** Caller-supplied approval booleans no
+  longer count. Approvals are HMAC-signed records (`issue_approval`) carrying
+  approver identity, role, exact amount, payee, purpose, issue and expiry
+  time, verified against an operator-held key (constructor or
+  `AGENT_CONTROLS_APPROVAL_KEY` environment variable, never in code). A
+  recipient or amount change after approval invalidates it, and a purpose
+  string alone is insufficient above threshold: exact payee is required.
+- **Append-only audit.** Entries are exposed read-only as copies, there is
+  no mutation API, and `export_anchor()` gives a count + head hash to anchor
+  externally so truncation or deletion is detected by `verify(anchor)`.
+- **Idempotency reserved at proposal.** Keys are reserved before success,
+  with named states (reserved/pending/executed/refused/killed_pending), and
+  an optional persisted store (`idempotency_store_path`) survives restart.
+- **Concurrency.** Budget check-and-reserve is atomic under a lock;
+  simultaneous requests cannot overspend.
+- **Decimal money.** Amounts are `Decimal`; NaN, infinity, negative, zero,
+  and sub-cent precision are refused.
+- **Reconciliation.** `reconcile(statement)` compares the journal against
+  external statement entries and names every break; zero unexplained means
+  exact agreement.
+- **Kill switch covers pending.** In-flight/queued proposals are refused
+  after a kill, immediately.
+- **Adversarial tests.** Forged approval, recipient change, prompt-injection
+  purpose, simultaneous over-budget, retry storm, restart between
+  authorization and execution, provider-disconnect reconciliation, and log
+  tampering/deletion are all covered in `test_agent_controls.py`.

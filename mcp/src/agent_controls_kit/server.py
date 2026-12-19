@@ -33,11 +33,12 @@ import os
 import sys
 import time
 
-from .agent_controls import AgentAuthorization
+from decimal import Decimal
+from .agent_controls import AgentAuthorization, Approval, to_money
 
 PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
 SERVER_NAME = "agent-controls"
-SERVER_VERSION = "0.1.0"
+SERVER_VERSION = "0.2.0"
 
 TOOLS = [
     {
@@ -151,7 +152,7 @@ class AgentControlsServer:
     # -- tools -------------------------------------------------------------
 
     def check_spend(self, args: dict) -> dict:
-        amount = float(args["amount"])
+        amount = to_money(args["amount"])
         purpose = str(args["purpose"])
         human = bool(args.get("human_approved", False))
         collective = bool(args.get("collective_approved", False))
@@ -188,24 +189,23 @@ class AgentControlsServer:
             "allowed": True,
             "reason": "allowed",
             "preview": True,
-            "toll_would_record": round(amount * auth.toll_rate, 10),
-            "remaining_budget": auth.remaining_budget(),
+            "toll_would_record": str((amount * auth.toll_rate).quantize(Decimal("0.01"))),
+            "remaining_budget": str(auth.remaining_budget()),
         }
 
     def authorize(self, args: dict) -> dict:
+        approvals = [Approval(**a) for a in args.get("approvals", [])]
         decision = self.auth.propose(
             idempotency_key=str(args["idempotency_key"]),
-            amount=float(args["amount"]),
-            purpose=str(args["purpose"]),
-            human_approved=bool(args.get("human_approved", False)),
-            collective_approved=bool(args.get("collective_approved", False)),
-        )
+            amount=str(args["amount"]), purpose=str(args["purpose"]),
+            payee=str(args.get("payee", "")), approvals=approvals)
+        if "toll" in decision: decision = {**decision, "toll": str(decision["toll"])}
         return {
             **decision,
-            "spent": self.auth.spent,
-            "remaining_budget": self.auth.remaining_budget(),
-            "toll_recorded_total": self.auth.toll_recorded,
-            "toll_collected_total": self.auth.toll_collected,
+            "spent": str(self.auth.spent),
+            "remaining_budget": str(self.auth.remaining_budget()),
+            "toll_recorded_total": str(self.auth.toll_recorded),
+            "toll_collected_total": str(self.auth.toll_collected),
         }
 
     def record_decision(self, args: dict) -> dict:
@@ -223,12 +223,13 @@ class AgentControlsServer:
         return {
             "agent_id": self.auth.agent_id,
             "killed": self.auth.killed,
-            "spent": self.auth.spent,
-            "remaining_budget": self.auth.remaining_budget(),
-            "toll_recorded_total": self.auth.toll_recorded,
-            "toll_collected_total": self.auth.toll_collected,
+            "spent": str(self.auth.spent),
+            "remaining_budget": str(self.auth.remaining_budget()),
+            "toll_recorded_total": str(self.auth.toll_recorded),
+            "toll_collected_total": str(self.auth.toll_collected),
             "chain_valid": self.auth.log.verify(),
-            "entries": self.auth.log.entries,
+            "entries": list(self.auth.log.entries),
+            "anchor": self.auth.log.export_anchor(),
         }
 
     def kill_switch(self, args: dict) -> dict:
@@ -292,7 +293,7 @@ class AgentControlsServer:
             "id": msg_id,
             "result": {
                 "content": [
-                    {"type": "text", "text": json.dumps(payload, sort_keys=True)}
+                    {"type": "text", "text": json.dumps(payload, sort_keys=True, default=str)}
                 ],
                 "structuredContent": payload,
                 "isError": is_error,

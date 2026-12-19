@@ -95,9 +95,9 @@ def main():
             "idempotency_key": "invoice-001", "amount": 250,
             "purpose": "operations"}))
         check("authorize allows within controls",
-              allowed["allowed"] is True and allowed["toll"] == 3.75)
+              allowed["allowed"] is True and allowed["toll"] == "3.75")
         check("authorize spends budget",
-              allowed["remaining_budget"] == 9750)
+              allowed["remaining_budget"] == "9750.00")
 
         refused = payload(call_tool(proc, 5, "authorize", {
             "idempotency_key": "invoice-002", "amount": 250,
@@ -127,8 +127,8 @@ def main():
         log = payload(call_tool(proc, 9, "audit_log", {}))
         check("audit_log chain verifies", log["chain_valid"] is True)
         check("audit_log reports spent and toll recorded, none collected",
-              log["spent"] == 250 and log["toll_recorded_total"] == 3.75
-              and log["toll_collected_total"] == 0.0)
+              log["spent"] == "250.00" and log["toll_recorded_total"] == "3.75"
+              and log["toll_collected_total"] == "0")
 
         killed = payload(call_tool(proc, 10, "kill_switch",
                                    {"reason": "test stop"}))
