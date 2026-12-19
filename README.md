@@ -36,7 +36,10 @@ to your first check / authorize / audit, runnable examples in
 ([LICENSING.md](LICENSING.md), [SUPPORT.md](SUPPORT.md) — direct
 support/license inquiries on Cash App **$jonVASQUEZberg**, note field
 for license/support; a payment alone does not grant a commercial
-license until a written agreement is signed).
+license until a written agreement is signed). Commercial license
+(Indie, $2,400/year) can also be purchased by card through Stripe:
+https://buy.stripe.com/5kQdRa6Uo4Rvfe6b1YaVa00 — the written license
+agreement still governs the grant.
 
 ## The controls
 
