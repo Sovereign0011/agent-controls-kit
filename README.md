@@ -1,6 +1,6 @@
 # Agent Controls Kit
 
-Version 0.2.1. Hardened from independent AI collaboration review (ChatGPT + Claude, Dec 2026).
+Version 0.3.0. Hardened from independent AI collaboration review (ChatGPT + Claude, Dec 2026).
 
 A small, dependency-free reference implementation of the controls an AI
 agent should operate under before it is allowed to move money.
@@ -148,8 +148,8 @@ Second collaboration pass (ChatGPT + Claude) applied:
 - **MCP parity.** The MCP schema advertises signed approvals and payee
   (no boolean approvals anywhere), environment config carries the
   approval key and store path, `check_spend` runs the core rules, and
-  `execute_pending`/`reconcile` tools expose pending execution and
-  reconciliation.
+  `reconcile` exposes reconciliation (superseded in v0.3.0:
+  execution authority removed from the agent surface).
 - **Threat model and disclosure.** See THREAT_MODEL.md and SECURITY.md.
 
 ## Reference deployment (the choke point)
@@ -169,3 +169,33 @@ The controls only bite if the wrapper is the sole path to money:
    anchor is written on a schedule and checked in reconciliation.
 5. Reconciliation runs continuously against the provider statement with
    alerting on any unexplained break; the kill switch is drilled.
+
+## v0.3.0 hardening (fourth and final collaboration pass)
+
+- **Execution authority separated from the agent.** `execute_pending`
+  is removed from the agent-facing MCP surface, along with
+  `record_decision` and `kill_switch`: the agent can only propose,
+  check, audit, and reconcile-read. Execution state advances in the
+  core only on a signed `ProviderConfirmation` from an
+  operator-registered provider/execution-service identity, bound to
+  request, amount, currency, account, provider transaction id, and new
+  state, with a one-time nonce. Forged, unregistered, replayed, or
+  agent-supplied state changes are refused; the agent cannot certify
+  its own outcome.
+- **Anchor required.** MCP `reconcile` refuses anchorless
+  internal-only verification. Reconciliation compares statement
+  provider id against the journal provider id, and a statement fee
+  with no journal fee is a named break, never skipped.
+- **Unknown-state guard.** While `unknown_needs_reconciliation` is open
+  for a fingerprint, a re-send of the same fingerprint is refused
+  until an authenticated confirmation resolves it. Resolution owner
+  (operator) and deadline are recorded on the entry.
+- **Canonical encoding strictness.** Signatures and fingerprints must
+  be exact-length lowercase hex, amounts canonical decimal, Ed25519
+  points canonically encoded and in-subgroup, malleable S+L refused.
+  The transaction fingerprint binds currency and account as well as
+  agent, request, amount, payee, purpose, and scope.
+- **Independent review pending.** See INDEPENDENT_REVIEW.md. AI
+  collaboration review is not independent assurance; independent
+  security review and a sandbox-rail pilot remain the adoption gate
+  before real money.

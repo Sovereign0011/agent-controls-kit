@@ -58,3 +58,15 @@ failed, and unknown states.
   standards), liability terms, and support terms are the deployer's,
   with counsel. The open core is Apache 2.0; the full pipeline behind it
   is licensed separately.
+
+- **Agent certifying its own outcome.** Execution state advances only
+  on a signed provider/execution-service confirmation bound to request,
+  amount, currency, account, provider transaction id, and state, nonce
+  one-time, provider registered by the operator. The agent-facing MCP
+  surface has no execution, decision-recording, or kill-switch tool.
+- **Unknown outcome re-send.** While an outcome is unknown, the same
+  fingerprint cannot be re-sent; resolution is by authenticated
+  confirmation, owner and deadline recorded.
+- **Self-attestation.** No independent review has been performed; see
+  INDEPENDENT_REVIEW.md. That review, plus a sandbox-rail pilot, is
+  the remaining adoption gate.

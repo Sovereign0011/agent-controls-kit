@@ -19,3 +19,5 @@ reference history.
 This kit moves no money and holds no rail credentials. Approval keys are
 operator-held (environment or constructor), never committed to code.
 Never paste keys, tokens, or account numbers into issues or reports.
+
+Independent review status and scope: see INDEPENDENT_REVIEW.md.

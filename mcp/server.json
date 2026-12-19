@@ -1,1 +1,74 @@
-{"$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json", "description": "Bounded, purpose-locked, human-approved spend controls for AI agents, with audit record.", "name": "io.github.Sovereign0011/agent-controls", "packages": [{"environmentVariables": [{"description": "Identity the authorization belongs to.", "isRequired": false, "name": "AGENT_CONTROLS_AGENT_ID"}, {"description": "Total budget the agent can never spend past.", "isRequired": false, "name": "AGENT_CONTROLS_BUDGET_TOTAL"}, {"description": "Cap on any single transaction.", "isRequired": false, "name": "AGENT_CONTROLS_PER_TRANSACTION_CAP"}, {"description": "Comma-separated purposes funds are locked to.", "isRequired": false, "name": "AGENT_CONTROLS_ALLOWED_PURPOSES"}, {"description": "Amount at or above which human approval is required.", "isRequired": false, "name": "AGENT_CONTROLS_HUMAN_APPROVAL_THRESHOLD"}, {"description": "Amount at or above which collective second approval is required.", "isRequired": false, "name": "AGENT_CONTROLS_COLLECTIVE_APPROVAL_THRESHOLD"}, {"description": "Operator-held approval signing key.", "isRequired": false, "name": "AGENT_CONTROLS_APPROVAL_KEY"}, {"description": "Durable file-locked store path for recovery.", "isRequired": false, "name": "AGENT_CONTROLS_STORE_PATH"}, {"description": "Comma-separated allowed payees.", "isRequired": false, "name": "AGENT_CONTROLS_PAYEE_ALLOWLIST"}, {"description": "Max authorized spends per window.", "isRequired": false, "name": "AGENT_CONTROLS_VELOCITY_LIMIT_COUNT"}], "identifier": "agent-controls-kit", "registryBaseUrl": "https://pypi.org", "registryType": "pypi", "runtimeHint": "uvx", "transport": {"type": "stdio"}, "version": "0.2.1"}], "repository": {"source": "github", "url": "https://github.com/Sovereign0011/agent-controls-kit"}, "version": "0.2.1"}
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "description": "Bounded, purpose-locked, human-approved spend controls for AI agents, with audit record.",
+  "name": "io.github.Sovereign0011/agent-controls",
+  "packages": [
+    {
+      "environmentVariables": [
+        {
+          "description": "Identity the authorization belongs to.",
+          "isRequired": false,
+          "name": "AGENT_CONTROLS_AGENT_ID"
+        },
+        {
+          "description": "Total budget the agent can never spend past.",
+          "isRequired": false,
+          "name": "AGENT_CONTROLS_BUDGET_TOTAL"
+        },
+        {
+          "description": "Cap on any single transaction.",
+          "isRequired": false,
+          "name": "AGENT_CONTROLS_PER_TRANSACTION_CAP"
+        },
+        {
+          "description": "Comma-separated purposes funds are locked to.",
+          "isRequired": false,
+          "name": "AGENT_CONTROLS_ALLOWED_PURPOSES"
+        },
+        {
+          "description": "Amount at or above which human approval is required.",
+          "isRequired": false,
+          "name": "AGENT_CONTROLS_HUMAN_APPROVAL_THRESHOLD"
+        },
+        {
+          "description": "Amount at or above which collective second approval is required.",
+          "isRequired": false,
+          "name": "AGENT_CONTROLS_COLLECTIVE_APPROVAL_THRESHOLD"
+        },
+        {
+          "description": "Operator-held approval signing key.",
+          "isRequired": false,
+          "name": "AGENT_CONTROLS_APPROVAL_KEY"
+        },
+        {
+          "description": "Durable file-locked store path for recovery.",
+          "isRequired": false,
+          "name": "AGENT_CONTROLS_STORE_PATH"
+        },
+        {
+          "description": "Comma-separated allowed payees.",
+          "isRequired": false,
+          "name": "AGENT_CONTROLS_PAYEE_ALLOWLIST"
+        },
+        {
+          "description": "Max authorized spends per window.",
+          "isRequired": false,
+          "name": "AGENT_CONTROLS_VELOCITY_LIMIT_COUNT"
+        }
+      ],
+      "identifier": "agent-controls-kit",
+      "registryBaseUrl": "https://pypi.org",
+      "registryType": "pypi",
+      "runtimeHint": "uvx",
+      "transport": {
+        "type": "stdio"
+      },
+      "version": "0.3.0"
+    }
+  ],
+  "repository": {
+    "source": "github",
+    "url": "https://github.com/Sovereign0011/agent-controls-kit"
+  },
+  "version": "0.3.0"
+}

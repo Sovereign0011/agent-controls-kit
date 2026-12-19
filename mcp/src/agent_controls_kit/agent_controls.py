@@ -1,8 +1,13 @@
-"""Agent Controls Kit v0.2.1: dependency-free reference controls for AI
+"""Agent Controls Kit v0.3.0: dependency-free reference controls for AI
 agents that move money.
 
-Hardened through two independent AI collaboration review passes
-(ChatGPT + Claude, Dec 2026). v0.2.1 adds: recovery correctness
+Hardened through four AI collaboration review passes (ChatGPT + Claude,
+Dec 2026; AI review, not independent human assurance — see
+INDEPENDENT_REVIEW.md). v0.3.0 separates execution-state authority from
+the agent: transitions require a signed provider/execution-service
+confirmation, the agent-facing MCP surface can only propose, check,
+audit, and reconcile-read, unknown-state re-sends are refused, and
+signature canonical encoding is strict. v0.2.1 added: recovery correctness
 (pending reservations, kill state, and audit history survive restart),
 execution-state separation (authorization is not execution), approval
 provenance binding (agent + unique request id + scope + transaction
@@ -52,9 +57,11 @@ def _hash_entry(prev, entry):
     payload = prev + json.dumps(entry, sort_keys=True, separators=(",", ":"), default=str)
     return hashlib.sha256(payload.encode()).hexdigest()
 
-def transaction_fingerprint(*, agent_id, request_id, amount, payee, purpose, scope="spend"):
+def transaction_fingerprint(*, agent_id, request_id, amount, payee, purpose,
+                            scope="spend", currency="USD", account_id=""):
     body = {"agent_id": agent_id, "request_id": request_id, "amount": str(to_money(amount)),
-            "payee": payee, "purpose": purpose, "scope": scope}
+            "payee": payee, "purpose": purpose, "scope": scope,
+            "currency": currency, "account_id": account_id}
     return hashlib.sha256(json.dumps(body, sort_keys=True,
                                      separators=(",", ":")).encode()).hexdigest()
 
@@ -96,6 +103,7 @@ def _ed_decode_point(s):
     if y >= _ED_Q: raise ValueError("point out of range")
     x = _ed_xrecover(y)
     if x & 1 != sign: x = _ED_Q - x
+    if _ed_encode_point((x, y)) != s: raise ValueError("non-canonical point encoding")
     return (x, y)
 def _ed_hint(m): return int.from_bytes(hashlib.sha512(m).digest(), "little")
 def ed25519_public_key(seed: bytes) -> bytes:
@@ -115,11 +123,17 @@ def ed25519_verify(public_key: bytes, msg: bytes, sig: bytes) -> bool:
         if len(sig) != 64 or len(public_key) != 32: return False
         R = _ed_decode_point(sig[:32]); A = _ed_decode_point(public_key)
         S = int.from_bytes(sig[32:], "little")
-        if S >= _ED_L: return False
+        if S >= _ED_L: return False  # malleable S+L refused
+        if _ed_mul(A, _ED_L) != (0, 1) or _ed_mul(R, _ED_L) != (0, 1):
+            return False  # small-order / non-subgroup point refused
         h = _ed_hint(sig[:32] + public_key + msg) % _ED_L
         return _ed_mul(_ED_B, S) == _ed_add(R, _ed_mul(A, h))
     except Exception:
         return False
+
+def _canonical_hex(value, length):
+    return (isinstance(value, str) and len(value) == length
+            and all(c in "0123456789abcdef" for c in value))
 
 @dataclass
 class Approval:
@@ -127,9 +141,11 @@ class Approval:
     issued_at: float; expires_at: float; signature: str = ""
     agent_id: str = ""; request_id: str = ""; scope: str = "spend"
     key_id: str = "default"; scheme: str = "hmac-sha256"; fingerprint: str = ""
+    currency: str = "USD"; account_id: str = ""
     def body(self): return {k: getattr(self, k) for k in
         ("approver_id","role","amount","payee","purpose","issued_at","expires_at",
-         "agent_id","request_id","scope","key_id","scheme","fingerprint")}
+         "agent_id","request_id","scope","key_id","scheme","fingerprint",
+         "currency","account_id")}
     def _msg(self): return json.dumps(self.body(), sort_keys=True,
                                       separators=(",", ":")).encode()
     def sign(self, key: bytes):
@@ -138,7 +154,22 @@ class Approval:
         self.scheme = "ed25519"
         self.signature = ed25519_sign(seed, self._msg()).hex(); return self
     def valid(self, key, *, amount, payee, purpose, now, agent_id="",
-              request_id="", public_key=None):
+              request_id="", public_key=None, currency="USD", account_id=""):
+        # Strict canonical encoding: no uppercase/padded hex, canonical
+        # decimal amount, exact signature length for the scheme.
+        if self.scheme not in ("hmac-sha256", "ed25519"):
+            return False, "approval scheme not allowed"
+        if not _canonical_hex(self.signature, 128 if self.scheme == "ed25519" else 64):
+            return False, "approval signature non-canonical encoding"
+        if not _canonical_hex(self.fingerprint, 64):
+            return False, "approval fingerprint non-canonical encoding"
+        try:
+            if str(to_money(self.amount)) != self.amount:
+                return False, "approval amount non-canonical encoding"
+        except Exception:
+            return False, "approval amount non-canonical encoding"
+        if self.currency != currency or self.account_id != account_id:
+            return False, "approval does not bind this currency+account"
         if self.issued_at > now + 300: return False, "approval issued in the future"
         if self.expires_at <= self.issued_at: return False, "approval expiry not after issue"
         if now > self.expires_at: return False, "approval expired"
@@ -150,7 +181,8 @@ class Approval:
             return False, "approval does not bind this unique request id"
         expect_fp = transaction_fingerprint(agent_id=self.agent_id,
             request_id=self.request_id, amount=amount, payee=payee,
-            purpose=purpose, scope=self.scope)
+            purpose=purpose, scope=self.scope, currency=currency,
+            account_id=account_id)
         if self.fingerprint != expect_fp:
             return False, "approval transaction fingerprint mismatch"
         if self.scheme == "ed25519":
@@ -167,42 +199,123 @@ class Approval:
         return True, "ok"
 
 def _new_approval(*, approver_id, role, amount, payee, purpose, agent_id,
-                  request_id, scope, key_id, ttl_seconds, now):
+                  request_id, scope, key_id, ttl_seconds, now,
+                  currency="USD", account_id=""):
     now = time.time() if now is None else now
     amount = str(to_money(amount))
     return Approval(approver_id, role, amount, payee, purpose, now,
                     now + ttl_seconds, agent_id=agent_id,
                     request_id=request_id or uuid.uuid4().hex, scope=scope,
-                    key_id=key_id,
+                    key_id=key_id, currency=currency, account_id=account_id,
                     fingerprint=transaction_fingerprint(
                         agent_id=agent_id, request_id=request_id or "",
-                        amount=amount, payee=payee, purpose=purpose, scope=scope))
+                        amount=amount, payee=payee, purpose=purpose, scope=scope,
+                        currency=currency, account_id=account_id))
 
 def issue_approval(key: bytes, *, approver_id, role, amount, payee, purpose,
                    agent_id="", request_id=None, scope="spend", key_id="default",
-                   ttl_seconds=900, now=None) -> Approval:
+                   ttl_seconds=900, now=None,
+                   currency="USD", account_id="") -> Approval:
     a = _new_approval(approver_id=approver_id, role=role, amount=amount,
         payee=payee, purpose=purpose, agent_id=agent_id,
         request_id=request_id, scope=scope, key_id=key_id,
-        ttl_seconds=ttl_seconds, now=now)
+        ttl_seconds=ttl_seconds, now=now, currency=currency,
+        account_id=account_id)
     if not request_id:  # fingerprint must cover the generated nonce
         a.fingerprint = transaction_fingerprint(agent_id=agent_id,
             request_id=a.request_id, amount=a.amount, payee=payee,
-            purpose=purpose, scope=scope)
+            purpose=purpose, scope=scope, currency=currency,
+            account_id=account_id)
     return a.sign(key)
 
 def issue_approval_ed25519(seed: bytes, *, approver_id, role, amount, payee,
                            purpose, agent_id="", request_id=None, scope="spend",
-                           key_id="default", ttl_seconds=900, now=None) -> Approval:
+                           key_id="default", ttl_seconds=900, now=None,
+                           currency="USD", account_id="") -> Approval:
     a = _new_approval(approver_id=approver_id, role=role, amount=amount,
         payee=payee, purpose=purpose, agent_id=agent_id,
         request_id=request_id, scope=scope, key_id=key_id,
-        ttl_seconds=ttl_seconds, now=now)
+        ttl_seconds=ttl_seconds, now=now, currency=currency,
+        account_id=account_id)
     if not request_id:
         a.fingerprint = transaction_fingerprint(agent_id=agent_id,
             request_id=a.request_id, amount=a.amount, payee=payee,
-            purpose=purpose, scope=scope)
+            purpose=purpose, scope=scope, currency=currency,
+            account_id=account_id)
     return a.sign_ed25519(seed)
+
+@dataclass
+class ProviderConfirmation:
+    """Signed execution-state confirmation from a provider / execution
+    service. This is the ONLY way execution state advances: the agent
+    cannot certify its own outcome. Bound to request, amount, currency,
+    account, provider transaction id, and new state; nonce one-time."""
+    provider_id: str; request_id: str; amount: str; currency: str
+    account_id: str; provider_transaction_id: str; new_state: str
+    nonce: str; issued_at: float; expires_at: float; signature: str = ""
+    key_id: str = "default"; scheme: str = "hmac-sha256"; fee: str = ""
+    def body(self): return {k: getattr(self, k) for k in
+        ("provider_id","request_id","amount","currency","account_id",
+         "provider_transaction_id","new_state","nonce","issued_at",
+         "expires_at","key_id","scheme","fee")}
+    def _msg(self): return json.dumps(self.body(), sort_keys=True,
+                                      separators=(",", ":")).encode()
+    def sign(self, key: bytes):
+        self.signature = hmac.new(key, self._msg(), hashlib.sha256).hexdigest(); return self
+    def sign_ed25519(self, seed: bytes):
+        self.scheme = "ed25519"
+        self.signature = ed25519_sign(seed, self._msg()).hex(); return self
+    def valid(self, key, *, record, new_state, now, public_key=None):
+        if self.scheme not in ("hmac-sha256", "ed25519"):
+            return False, "confirmation scheme not allowed"
+        if not _canonical_hex(self.signature, 128 if self.scheme == "ed25519" else 64):
+            return False, "confirmation signature non-canonical encoding"
+        try:
+            if str(to_money(self.amount)) != self.amount:
+                return False, "confirmation amount non-canonical encoding"
+            if self.fee and str(to_money(self.fee)) != self.fee:
+                return False, "confirmation fee non-canonical encoding"
+        except Exception:
+            return False, "confirmation amount non-canonical encoding"
+        if self.issued_at > now + 300: return False, "confirmation issued in the future"
+        if self.expires_at <= self.issued_at: return False, "confirmation expiry not after issue"
+        if now > self.expires_at: return False, "confirmation expired"
+        if self.new_state != new_state:
+            return False, "confirmation does not bind this state"
+        if (self.amount != record["amount"] or self.currency != record.get("currency")
+                or self.account_id != record.get("account_id", "")):
+            return False, "confirmation does not bind amount+currency+account"
+        if not self.provider_transaction_id:
+            return False, "confirmation missing provider transaction id"
+        if self.scheme == "ed25519":
+            if not public_key: return False, "no provider public key registered"
+            if not ed25519_verify(public_key, self._msg(), bytes.fromhex(self.signature)):
+                return False, "confirmation signature invalid (forged)"
+            return True, "ok"
+        if not key: return False, "no provider confirmation key configured"
+        expect = hmac.new(key, self._msg(), hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(expect, self.signature):
+            return False, "confirmation signature invalid (forged)"
+        return True, "ok"
+
+def _new_confirmation(*, provider_id, request_id, amount, currency, account_id,
+                      provider_transaction_id, new_state, nonce, key_id,
+                      ttl_seconds, now, fee):
+    now = time.time() if now is None else now
+    return ProviderConfirmation(provider_id, request_id, str(to_money(amount)),
+        currency, account_id, provider_transaction_id, new_state,
+        nonce or uuid.uuid4().hex, now, now + ttl_seconds, key_id=key_id,
+        fee=str(to_money(fee)) if fee != "" else "")
+
+def issue_provider_confirmation(key: bytes, **kw) -> ProviderConfirmation:
+    kw.setdefault("nonce", None); kw.setdefault("key_id", "default")
+    kw.setdefault("ttl_seconds", 900); kw.setdefault("now", None); kw.setdefault("fee", "")
+    return _new_confirmation(**kw).sign(key)
+
+def issue_provider_confirmation_ed25519(seed: bytes, **kw) -> ProviderConfirmation:
+    kw.setdefault("nonce", None); kw.setdefault("key_id", "default")
+    kw.setdefault("ttl_seconds", 900); kw.setdefault("now", None); kw.setdefault("fee", "")
+    return _new_confirmation(**kw).sign_ed25519(seed)
 
 class AuditLog:
     """Append-only: entries exposed as read-only tuple of copies, no
@@ -259,11 +372,17 @@ class AgentAuthorization:
     velocity_window_seconds: float = 3600
     payee_allowlist: frozenset | None = None
     first_time_payee_escalation: bool = False   # first payee needs human approval
+    provider_registry: dict | None = None      # provider_id -> iterable of states it may confirm
+    provider_keys: dict | None = None          # key_id -> HMAC bytes (execution service)
+    provider_public_keys: dict | None = None   # provider_id -> Ed25519 public key bytes/hex
+    revoked_provider_key_ids: frozenset = frozenset()
+    unknown_resolution_timeout_seconds: float = 86400  # operator resolves unknown within this
     toll_recorded: Decimal = Decimal("0"); toll_collected: Decimal = Decimal("0")
     killed: bool = False
     log: AuditLog = field(default_factory=AuditLog)
     _keys: dict = field(default_factory=dict)
     _consumed_nonces: set = field(default_factory=set)
+    _consumed_confirmation_nonces: set = field(default_factory=set)
     _lock: threading.RLock = field(default_factory=threading.RLock)
 
     def __post_init__(self):
@@ -305,6 +424,8 @@ class AgentAuthorization:
         if isinstance(data, dict) and "keys" in data:
             self._keys = data["keys"]; self.killed = bool(data.get("killed"))
             self._consumed_nonces = set(data.get("consumed_nonces", []))
+            self._consumed_confirmation_nonces = set(
+                data.get("consumed_confirmation_nonces", []))
             self.toll_recorded = Decimal(data.get("toll_recorded", "0"))
             self.log = AuditLog(data.get("audit", []))
         else:  # v0.2.0 store: bare key map
@@ -314,6 +435,7 @@ class AgentAuthorization:
         if not self.store_path: return
         data = {"keys": self._keys, "killed": self.killed,
                 "consumed_nonces": sorted(self._consumed_nonces),
+                "consumed_confirmation_nonces": sorted(self._consumed_confirmation_nonces),
                 "toll_recorded": str(self.toll_recorded),
                 "audit": list(self.log._entries)}
         tmp = self.store_path + f".tmp{os.getpid()}"
@@ -381,7 +503,11 @@ class AgentAuthorization:
                     f"duplicate submission refused (state={self._keys[idempotency_key]['state']})")
             self._keys[idempotency_key] = {"state": "reserved", "amount": str(amt),
                 "payee": payee, "purpose": purpose, "ts": now,
-                "currency": self.currency, "account_id": self.account_id}
+                "currency": self.currency, "account_id": self.account_id,
+                "fingerprint": transaction_fingerprint(
+                    agent_id=self.agent_id, request_id="", amount=amt,
+                    payee=payee, purpose=purpose, currency=self.currency,
+                    account_id=self.account_id)}
             reason = self._check(amt, purpose, payee, approvals, now, idempotency_key)
             if reason:
                 self._keys[idempotency_key]["state"] = "refused"
@@ -394,16 +520,20 @@ class AgentAuthorization:
             # log written before the state is persisted/advanced
             self.log.append("proposal_authorized",
                             self._detail(idempotency_key, amt, purpose, payee, "authorized", toll))
-            if execute:
-                return self._transition_locked(idempotency_key, "submitted")
+            # execute=True from the agent surface authorizes only: state
+            # advances solely on a signed provider confirmation.
             return {"allowed": True, "reason": "authorized", "toll": toll,
                     "state": "authorized"}
         return self._mutate(_do)
 
-    def transition(self, idempotency_key, new_state, *, provider_id=None):
-        """Advance execution state: submitted/accepted/settled/reversed/
-        failed/unknown_needs_reconciliation. Checked at execution time,
-        so a persisted kill switch blocks submission after restart."""
+    def transition(self, idempotency_key, new_state, *, confirmation=None,
+                   provider_id=None, now=None):
+        """Advance execution state. Requires a signed ProviderConfirmation
+        from an operator-registered provider/execution-service identity,
+        bound to request+amount+currency+account+provider transaction id
+        +state, nonce one-time. The agent cannot certify its own outcome;
+        an unsigned or agent-supplied state change is refused."""
+        now = time.time() if now is None else now
         def _do():
             r = self._keys.get(idempotency_key)
             if not r: return {"allowed": False, "reason": "unknown idempotency key"}
@@ -414,12 +544,45 @@ class AgentAuthorization:
             if new_state not in TRANSITIONS.get(r["state"], set()):
                 return {"allowed": False,
                         "reason": f"illegal transition {r['state']} -> {new_state}"}
-            if provider_id: r["provider_id"] = provider_id
+            c = confirmation
+            if not isinstance(c, ProviderConfirmation):
+                return {"allowed": False, "reason":
+                    "signed provider confirmation required (agent cannot certify its own outcome)"}
+            if c.request_id != idempotency_key:
+                return {"allowed": False, "reason": "confirmation does not bind this request"}
+            if c.nonce in self._consumed_confirmation_nonces:
+                return {"allowed": False, "reason": "confirmation replay refused (nonce consumed)"}
+            if self.provider_registry is not None:
+                states = self.provider_registry.get(c.provider_id)
+                if not states or new_state not in states:
+                    return {"allowed": False,
+                            "reason": "provider not registered for this state"}
+            if c.key_id in self.revoked_provider_key_ids:
+                return {"allowed": False, "reason": "provider confirmation key revoked"}
+            pub = None
+            if c.scheme == "ed25519" and self.provider_public_keys:
+                pub = self.provider_public_keys.get(c.provider_id)
+                if isinstance(pub, str): pub = bytes.fromhex(pub)
+            key = (self.provider_keys or {}).get(c.key_id)
+            ok, why = c.valid(key, record=r, new_state=new_state, now=now,
+                              public_key=pub)
+            if not ok: return {"allowed": False, "reason": why}
+            self._consumed_confirmation_nonces.add(c.nonce)
+            r["provider_id"] = c.provider_transaction_id
+            r["provider_identity"] = c.provider_id
+            if c.fee: r["fee"] = c.fee
+            if new_state == "unknown_needs_reconciliation":
+                r["unknown_since"] = now
+                r["unknown_resolution_owner"] = "operator"
+                r["unknown_resolution_deadline"] = now + self.unknown_resolution_timeout_seconds
             return self._transition_locked(idempotency_key, new_state)
         return self._mutate(_do)
 
-    def execute(self, idempotency_key):  # submit an authorized proposal
-        return self.transition(idempotency_key, "submitted")
+    def execute(self, idempotency_key, *, confirmation=None):
+        """Submit an authorized proposal — only on signed provider
+        confirmation, never on the agent's word."""
+        return self.transition(idempotency_key, "submitted",
+                               confirmation=confirmation)
 
     def _transition_locked(self, key, new_state):
         r = self._keys[key]; amount = Decimal(r["amount"])
@@ -441,6 +604,15 @@ class AgentAuthorization:
 
     def _check(self, amount, purpose, payee, approvals, now, request_id):
         if self.killed: return "kill switch is on"
+        fp = transaction_fingerprint(agent_id=self.agent_id, request_id="",
+            amount=amount, payee=payee, purpose=purpose,
+            currency=self.currency, account_id=self.account_id)
+        for k, r in self._keys.items():
+            if (r["state"] == "unknown_needs_reconciliation"
+                    and r.get("fingerprint") == fp and k != request_id):
+                return ("unknown outcome open for this fingerprint; re-send "
+                        "refused until operator resolves it by authenticated "
+                        "confirmation")
         if amount <= 0: return "amount must be positive"
         if now > self.expires_at: return "authorization has expired"
         if purpose not in self.allowed_purposes: return "purpose is not allowed (purpose lock)"
@@ -487,7 +659,8 @@ class AgentAuthorization:
             key = self.approval_keys.get(a.key_id)
             ok, why = a.valid(key, amount=amount, payee=payee, purpose=purpose,
                               now=now, agent_id=self.agent_id,
-                              request_id=request_id, public_key=pub)
+                              request_id=request_id, public_key=pub,
+                              currency=self.currency, account_id=self.account_id)
             if not ok: return f"{role} {why}"
         return None
 
@@ -528,9 +701,18 @@ class AgentAuthorization:
                         to_money(s["settled_amount"]) != amt:
                     breaks.append({"key": k, "break": "partial settlement",
                         "amount": str(amt), "settled": str(s["settled_amount"])}); ok = False
-                if s.get("fee") is not None and r.get("fee") is not None and \
-                        to_money(s["fee"]) != to_money(r["fee"]):
-                    breaks.append({"key": k, "break": "fee mismatch"}); ok = False
+                if (s.get("provider_id") or r.get("provider_id")) and \
+                        s.get("provider_id") != r.get("provider_id"):
+                    breaks.append({"key": k, "break": "provider id mismatch",
+                        "journal": r.get("provider_id"),
+                        "statement": s.get("provider_id")}); ok = False
+                # Fee compared independently: a statement fee with no
+                # journal fee is a named break, never silently skipped.
+                if s.get("fee") is not None and \
+                        to_money(s["fee"]) != to_money(r.get("fee", "0")):
+                    breaks.append({"key": k, "break": "fee mismatch",
+                        "journal": r.get("fee", "0.00"),
+                        "statement": str(s["fee"])}); ok = False
                 if ok: matched += 1
             for k, r in sorted(journal.items()):
                 if period_start is not None and r.get("ts", 0) < period_start: continue

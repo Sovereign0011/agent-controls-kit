@@ -91,9 +91,11 @@ def main():
 
         listed = rpc(proc, 2, "tools/list")
         names = [t["name"] for t in listed["result"]["tools"]]
-        check("tools/list exposes all seven tools",
-              names == ["check_spend", "authorize", "execute_pending",
-                        "reconcile", "record_decision", "audit_log", "kill_switch"])
+        check("tools/list exposes only propose/check/audit/reconcile-read",
+              names == ["check_spend", "authorize", "reconcile", "audit_log"])
+        check("no execution authority on agent surface",
+              "execute_pending" not in names and "kill_switch" not in names
+              and "record_decision" not in names)
         schema_text = json.dumps(listed["result"]["tools"])
         check("no boolean approvals in any schema",
               "human_approved" not in schema_text
@@ -147,18 +149,25 @@ def main():
             "purpose": "operations", "payee": "vendor",
             "approvals": [signed("invoice-004a", "750")]}))
         check("approval replay refused", replay["allowed"] is False)
-        for i, state in enumerate(["submitted", "accepted", "settled"]):
-            step = payload(call_tool(proc, 63 + i, "execute_pending", {
-                "idempotency_key": "invoice-001", "state": state,
-                "provider_id": "prov-1"}))
-        check("execute_pending settles", step["allowed"] is True
-              and step["state"] == "settled" and step["spent"] == "250.00")
-        rec = payload(call_tool(proc, 66, "reconcile", {"statement": [
+        certify = call_tool(proc, 63, "execute_pending", {
+            "idempotency_key": "invoice-001", "state": "settled",
+            "provider_id": "prov-1"})
+        check("agent certifying own settlement refused (no such tool)",
+              certify["isError"] is True)
+        anchorless = payload(call_tool(proc, 64, "reconcile", {"statement": [
             {"idempotency_key": "invoice-001", "amount": "250",
-             "state": "settled", "provider_id": "prov-1"},
+             "state": "authorized"}]}))
+        check("anchorless reconcile refused",
+              anchorless.get("allowed") is False
+              and "anchor" in anchorless.get("error", ""))
+        log0 = payload(call_tool(proc, 65, "audit_log", {}))
+        rec = payload(call_tool(proc, 66, "reconcile", {
+            "anchor": log0["anchor"], "statement": [
+            {"idempotency_key": "invoice-001", "amount": "250",
+             "state": "authorized"},
             {"idempotency_key": "invoice-004a", "amount": "750",
              "state": "authorized"}]}))
-        check("reconcile clean via MCP", rec["unexplained"] == 0
+        check("reconcile clean via MCP with anchor", rec["unexplained"] == 0
               and rec["matched"] == 2)
 
         duplicate = payload(call_tool(proc, 7, "authorize", {
@@ -168,27 +177,15 @@ def main():
               duplicate["allowed"] is False
               and "duplicate" in duplicate["reason"])
 
-        recorded = payload(call_tool(proc, 8, "record_decision",
-                                     {"decision": "operator reviewed the log"}))
-        check("record_decision appends to the log",
-              recorded["recorded"] is True and recorded["seq"] >= 1)
-
         log = payload(call_tool(proc, 9, "audit_log", {}))
         check("audit_log chain verifies", log["chain_valid"] is True)
         check("audit_log reports spent and toll recorded, none collected",
-              log["spent"] == "250.00" and log["toll_recorded_total"] == "15.00"
+              log["spent"] == "0" and log["toll_recorded_total"] == "15.00"
               and log["toll_collected_total"] == "0")
 
-        killed = payload(call_tool(proc, 10, "kill_switch",
-                                   {"reason": "test stop"}))
-        check("kill_switch engages", killed["killed"] is True)
-
-        after_kill = payload(call_tool(proc, 11, "authorize", {
-            "idempotency_key": "invoice-004", "amount": 10,
-            "purpose": "operations"}))
-        check("authorize refuses everything after the kill switch",
-              after_kill["allowed"] is False
-              and "kill switch" in after_kill["reason"])
+        kill_try = call_tool(proc, 10, "kill_switch", {"reason": "test"})
+        check("kill switch is operator-only, not agent-facing",
+              kill_try["isError"] is True)
 
         unknown = call_tool(proc, 12, "no_such_tool", {})
         check("unknown tool returns an error result",

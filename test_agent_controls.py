@@ -1,24 +1,35 @@
-"""Tests v0.2.1 incl adversarial. python3 test_agent_controls.py"""
+"""Tests v0.3.0 incl adversarial. python3 test_agent_controls.py"""
 import multiprocessing as mp, os, tempfile, threading, time
 from decimal import Decimal
 from agent_controls import (AgentAuthorization, Approval, issue_approval,
-    issue_approval_ed25519, ed25519_public_key)
+    issue_approval_ed25519, ed25519_public_key, ProviderConfirmation,
+    issue_provider_confirmation, issue_provider_confirmation_ed25519,
+    ed25519_sign)
 
 KEY = b"operator-test-key-not-a-secret"
+PKEY = b"provider-test-key-not-a-secret"
 def make_auth(**o):
     base = dict(agent_id="agent-demo-1", budget_total="10000", per_transaction_cap="2500",
         expires_at=time.time()+3600, allowed_purposes=frozenset({"housing","vehicle","operations"}),
         human_approval_threshold="1000", collective_approval_threshold="100000",
-        approval_key=KEY)
+        approval_key=KEY, provider_keys={"default": PKEY},
+        provider_registry={"exec-service": ["submitted","accepted","settled",
+            "reversed","failed","unknown_needs_reconciliation"]})
     base.update(o); return AgentAuthorization(**base)
 def check(name, cond):
     print(("PASS " if cond else "FAIL ")+name); assert cond, name
 def appr(role, amount, payee, purpose, req, key=KEY, approver="mai", **kw):
     return issue_approval(key, approver_id=approver, role=role, amount=amount,
         payee=payee, purpose=purpose, agent_id="agent-demo-1", request_id=req, **kw)
-def settle(auth, key):
+def conf(auth, key, state, amount=None, txn=None, **kw):
+    r = auth._keys[key]
+    return issue_provider_confirmation(PKEY, provider_id="exec-service",
+        request_id=key, amount=amount or r["amount"], currency=r["currency"],
+        account_id=r["account_id"], provider_transaction_id=txn or f"prov-{key}",
+        new_state=state, **kw)
+def settle(auth, key, txn=None):
     for s in ("submitted","accepted","settled"):
-        assert auth.transition(key, s)["allowed"], (key, s)
+        assert auth.transition(key, s, confirmation=conf(auth, key, s, txn=txn))["allowed"], (key, s)
 
 def _proc_spend(path, i, q):
     a = make_auth(budget_total="1000", per_transaction_cap="1000",
@@ -35,7 +46,7 @@ def main():
     check("budget committed", auth.remaining_budget() == Decimal("9500.00"))
     settle(auth, "k1")
     check("settled counts as spent", auth.spent == Decimal("500.00"))
-    check("illegal transition refused", not auth.transition("k1", "submitted")["allowed"])
+    check("illegal transition refused", not auth.transition("k1", "submitted", confirmation=conf(auth,"k1","submitted"))["allowed"])
     check("duplicate refused", not auth.propose(idempotency_key="k1", amount="500",
           purpose="housing", payee="landlord")["allowed"])
     check("purpose lock", not auth.propose(idempotency_key="k2", amount="100", purpose="gambling", payee="x")["allowed"])
@@ -155,20 +166,21 @@ def main():
           idempotency_key="r3", amount="1500", purpose="vehicle", payee="dealer",
           approvals=[appr("human","1500","dealer","vehicle","r2")])["allowed"])
     check("audit history restored + verifies", a7b.log.verify() and len(a7b.log.entries) >= 2)
-    check("pending executes after restart", a7b.execute("r1")["allowed"])
+    check("pending executes after restart on signed confirmation", a7b.execute("r1", confirmation=conf(a7b,"r1","submitted"))["allowed"])
     a7b.kill("drill")
     a7c = make_auth(store_path=path)  # restart after kill
     check("kill state persists across restart", a7c.killed and not a7c.propose(
           idempotency_key="r4", amount="10", purpose="housing", payee="x")["allowed"])
-    check("kill checked at execution after restart", not a7c.execute("r2")["allowed"])
+    check("kill checked at execution after restart", not a7c.execute("r2", confirmation=conf(a7c,"r2","submitted"))["allowed"])
     # execution states incl unknown + reversal
     a8 = make_auth()
     a8.propose(idempotency_key="u1", amount="100", purpose="housing", payee="x")
-    a8.transition("u1", "submitted")
+    a8.transition("u1", "submitted", confirmation=conf(a8,"u1","submitted"))
     check("provider timeout -> unknown state", a8.transition(
-          "u1", "unknown_needs_reconciliation")["allowed"])
+          "u1", "unknown_needs_reconciliation",
+          confirmation=conf(a8,"u1","unknown_needs_reconciliation"))["allowed"])
     check("unknown still commits budget", a8.remaining_budget() == Decimal("9900.00"))
-    a8.transition("u1", "settled"); a8.transition("u1", "reversed")
+    a8.transition("u1", "settled", confirmation=conf(a8,"u1","settled")); a8.transition("u1", "reversed", confirmation=conf(a8,"u1","reversed"))
     check("reversal frees budget", a8.remaining_budget() == Decimal("10000.00"))
     # cross-process: two+ processes, one store, no overspend
     ppath = os.path.join(tempfile.mkdtemp(), "store.json")
@@ -193,9 +205,9 @@ def main():
     for k, amt, payee in (("s1","100","x"),("s2","200","y")):
         a9.propose(idempotency_key=k, amount=amt, purpose="housing", payee=payee); settle(a9, k)
     stmt = [{"idempotency_key":"s1","amount":"100","currency":"USD","account_id":"acct-1",
-             "provider_id":"prov-1","state":"settled"},
+             "provider_id":"prov-s1","state":"settled"},
             {"idempotency_key":"s2","amount":"200","currency":"USD","account_id":"acct-1",
-             "provider_id":"prov-2","state":"settled"}]
+             "provider_id":"prov-s2","state":"settled"}]
     rec = a9.reconcile(stmt, anchor=a9.log.export_anchor(), expected_count=2, expected_total="300")
     check("reconcile clean zero unexplained", rec["unexplained"] == 0 and rec["matched"] == 2)
     bad_stmt = stmt + [dict(stmt[0]), {"idempotency_key":"s9","amount":"5"}]
@@ -212,5 +224,84 @@ def main():
     rec = a9.reconcile(stmt, anchor={"count": 999, "head_hash": "0"*64})
     check("anchor enforced in reconcile", not rec["chain_valid"]
           and any("anchor" in b["break"] for b in rec["breaks"]))
+
+    # --- v0.3.0: execution authority separated from the agent ---
+    a10 = make_auth()
+    a10.propose(idempotency_key="x1", amount="100", purpose="housing", payee="x")
+    check("agent certifying own settlement refused (no confirmation)",
+          not a10.transition("x1", "submitted")["allowed"]
+          and not a10.execute("x1")["allowed"] and a10.spent == 0)
+    forged = issue_provider_confirmation(b"attacker-key", provider_id="exec-service",
+        request_id="x1", amount="100", currency="USD", account_id="",
+        provider_transaction_id="prov-x1", new_state="submitted")
+    check("forged provider confirmation refused",
+          not a10.transition("x1", "submitted", confirmation=forged)["allowed"])
+    unreg = issue_provider_confirmation(PKEY, provider_id="mallory",
+        request_id="x1", amount="100", currency="USD", account_id="",
+        provider_transaction_id="prov-x1", new_state="submitted")
+    check("unregistered provider refused",
+          not a10.transition("x1", "submitted", confirmation=unreg)["allowed"])
+    wrong_amt = conf(a10, "x1", "submitted", amount="999")
+    check("confirmation bound to amount", not a10.transition(
+          "x1", "submitted", confirmation=wrong_amt)["allowed"])
+    good = conf(a10, "x1", "submitted")
+    check("signed provider confirmation advances",
+          a10.transition("x1", "submitted", confirmation=good)["allowed"])
+    check("replayed confirmation refused", not a10.transition(
+          "x1", "accepted", confirmation=good)["allowed"])
+    # Ed25519 provider confirmation
+    pseed = bytes(range(64, 96))
+    a11 = make_auth(provider_keys=None,
+                    provider_public_keys={"exec-service": ed25519_public_key(pseed)})
+    a11.propose(idempotency_key="x2", amount="100", purpose="housing", payee="x")
+    ec = issue_provider_confirmation_ed25519(pseed, provider_id="exec-service",
+        request_id="x2", amount="100", currency="USD", account_id="",
+        provider_transaction_id="prov-x2", new_state="submitted")
+    check("ed25519 provider confirmation advances",
+          a11.transition("x2", "submitted", confirmation=ec)["allowed"])
+    # unknown-state guard: same fingerprint re-send refused until resolved
+    a12 = make_auth()
+    a12.propose(idempotency_key="u9", amount="100", purpose="housing", payee="x")
+    a12.transition("u9", "submitted", confirmation=conf(a12,"u9","submitted"))
+    a12.transition("u9", "unknown_needs_reconciliation",
+                   confirmation=conf(a12,"u9","unknown_needs_reconciliation"))
+    check("unknown-state re-send same fingerprint refused",
+          not a12.propose(idempotency_key="u10", amount="100",
+                          purpose="housing", payee="x")["allowed"])
+    check("unknown resolution owner/deadline recorded",
+          a12._keys["u9"].get("unknown_resolution_owner") == "operator"
+          and a12._keys["u9"].get("unknown_resolution_deadline", 0) > time.time())
+    a12.transition("u9", "failed", confirmation=conf(a12,"u9","failed"))
+    check("re-send allowed after authenticated resolution",
+          a12.propose(idempotency_key="u11", amount="100",
+                      purpose="housing", payee="x")["allowed"])
+    # canonical encoding strictness
+    a13 = make_auth()
+    up = appr("human","1500","dealer","vehicle","cc1"); up.signature = up.signature.upper()
+    check("uppercase signature refused (non-canonical)", not a13.propose(
+          idempotency_key="cc1", amount="1500", purpose="vehicle", payee="dealer",
+          approvals=[up])["allowed"])
+    nc = appr("human","1500","dealer","vehicle","cc2"); nc.amount = "1500.0"
+    check("non-canonical amount refused", not a13.propose(
+          idempotency_key="cc2", amount="1500", purpose="vehicle", payee="dealer",
+          approvals=[nc])["allowed"])
+    # fingerprint binds currency/account: approval for other account refused
+    a14 = make_auth(account_id="acct-9")
+    check("approval bound to account", not a14.propose(idempotency_key="cc3",
+          amount="1500", purpose="vehicle", payee="dealer",
+          approvals=[appr("human","1500","dealer","vehicle","cc3")])["allowed"])
+    check("approval with matching account allows", a14.propose(
+          idempotency_key="cc4", amount="1500", purpose="vehicle", payee="dealer",
+          approvals=[appr("human","1500","dealer","vehicle","cc4",
+                          account_id="acct-9")])["allowed"])
+    # reconcile provider-id + fee independence
+    a15 = make_auth(); a15.propose(idempotency_key="f1", amount="100",
+                                   purpose="housing", payee="x"); settle(a15, "f1")
+    rec = a15.reconcile([{"idempotency_key":"f1","amount":"100","state":"settled",
+                          "provider_id":"prov-WRONG","fee":"2.50"}],
+                        anchor=a15.log.export_anchor())
+    kinds = " | ".join(b["break"] for b in rec["breaks"])
+    check("provider-id mismatch + statement-only fee named",
+          "provider id mismatch" in kinds and "fee mismatch" in kinds)
     print("ALL TESTS PASSED")
 if __name__ == "__main__": main()

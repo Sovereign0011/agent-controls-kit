@@ -8,12 +8,17 @@ MCP client can call before an agent moves money:
   without recording or spending. Signed approvals only; no booleans.
 - authorize: decide and record a proposal. Authorization is not
   execution: an allowed proposal is state "authorized", budget committed.
-- execute_pending: advance execution state (submitted/accepted/settled/
-  reversed/failed/unknown_needs_reconciliation), kill-checked.
 - reconcile: compare the journal against external statement rows.
-- record_decision: append an operator decision to the audit log.
+  An external anchor is required; anchorless internal-only
+  verification is refused on this surface.
 - audit_log: read the hash-chained audit log and verify it.
-- kill_switch: stop everything at once (persists across restart).
+
+Execution-state authority is NOT on this agent-facing surface: there is
+no execute_pending, record_decision, or kill_switch tool. State advances
+only in the core, on a signed provider/execution-service confirmation
+(see agent_controls.ProviderConfirmation), and the kill switch is an
+operator action. The agent can propose, check, audit, and
+reconcile-read — it cannot certify its own outcome.
 
 This server moves no money. It decides whether a proposed action is allowed
 and records the decision so the record can be checked later.
@@ -53,7 +58,7 @@ from .agent_controls import AgentAuthorization, Approval
 
 PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
 SERVER_NAME = "agent-controls"
-SERVER_VERSION = "0.2.1"
+SERVER_VERSION = "0.3.0"
 
 APPROVAL_SCHEMA = {
     "type": "array",
@@ -65,6 +70,7 @@ APPROVAL_SCHEMA = {
         "expires_at": {"type": "number"}, "signature": {"type": "string"},
         "agent_id": {"type": "string"}, "request_id": {"type": "string"},
         "scope": {"type": "string"}, "key_id": {"type": "string"},
+        "currency": {"type": "string"}, "account_id": {"type": "string"},
         "scheme": {"type": "string"}, "fingerprint": {"type": "string"}},
         "required": ["approver_id", "role", "amount", "payee", "purpose",
                      "issued_at", "expires_at", "signature", "agent_id",
@@ -87,35 +93,18 @@ TOOLS = [
      "inputSchema": {"type": "object", "properties": {
          "idempotency_key": {"type": "string"}, **SPEND_PROPS},
          "required": ["idempotency_key", "amount", "purpose"]}},
-    {"name": "execute_pending",
-     "description": "Advance an authorized proposal through execution states: submitted, accepted, settled, reversed, failed, unknown_needs_reconciliation. Kill switch is checked at execution time.",
-     "inputSchema": {"type": "object", "properties": {
-         "idempotency_key": {"type": "string"},
-         "state": {"type": "string", "enum": ["submitted", "accepted", "settled",
-                   "reversed", "failed", "unknown_needs_reconciliation"]},
-         "provider_id": {"type": "string"}},
-         "required": ["idempotency_key", "state"]}},
     {"name": "reconcile",
-     "description": "Reconcile the journal against external statement rows; every break is named, zero unexplained means exact agreement. An external anchor, when provided, is enforced.",
+     "description": "Reconcile the journal against external statement rows; every break is named, zero unexplained means exact agreement. An external anchor is required.",
      "inputSchema": {"type": "object", "properties": {
          "statement": {"type": "array", "items": {"type": "object"}},
          "anchor": {"type": "object"},
          "expected_count": {"type": "integer"},
          "expected_total": {"type": "string"}},
-         "required": ["statement"]}},
-    {"name": "record_decision",
-     "description": "Append an operator decision to the audit log. Append-only; a correction is a new entry naming what it corrects.",
-     "inputSchema": {"type": "object", "properties": {
-         "decision": {"type": "string"}, "detail": {"type": "object"}},
-         "required": ["decision"]}},
+         "required": ["statement", "anchor"]}},
     {"name": "audit_log",
      "description": "Read the append-only hash-chained audit log, verify the chain, and report committed, settled, remaining budget, and recorded toll.",
      "inputSchema": {"type": "object", "properties": {
          "anchor": {"type": "object"}}}},
-    {"name": "kill_switch",
-     "description": "Stop everything at once, including pending proposals. Persists across restart when a store path is configured.",
-     "inputSchema": {"type": "object", "properties": {
-         "reason": {"type": "string", "default": "operator kill switch"}}}},
 ]
 
 
@@ -193,32 +182,14 @@ class AgentControlsServer:
                 "toll_recorded_total": str(self.auth.toll_recorded),
                 "toll_collected_total": str(self.auth.toll_collected)}
 
-    def execute_pending(self, args: dict) -> dict:
-        decision = self.auth.transition(
-            str(args["idempotency_key"]), str(args["state"]),
-            provider_id=args.get("provider_id"))
-        if "toll" in decision:
-            decision = {**decision, "toll": str(decision["toll"])}
-        return {**decision, "spent": str(self.auth.spent),
-                "committed": str(self.auth.committed),
-                "remaining_budget": str(self.auth.remaining_budget())}
-
     def reconcile(self, args: dict) -> dict:
+        if not args.get("anchor"):
+            return {"allowed": False, "error":
+                    "external anchor required (anchorless reconcile refused)"}
         return self.auth.reconcile(
             args["statement"], anchor=args.get("anchor"),
             expected_count=args.get("expected_count"),
             expected_total=args.get("expected_total"))
-
-    def record_decision(self, args: dict) -> dict:
-        entry = self.auth.log.append(
-            "recorded_decision",
-            {
-                "agent_id": self.auth.agent_id,
-                "decision": str(args["decision"]),
-                "detail": args.get("detail", {}),
-            },
-        )
-        return {"recorded": True, "seq": entry["seq"], "hash": entry["hash"]}
 
     def audit_log(self, args: dict) -> dict:
         return {
@@ -234,9 +205,6 @@ class AgentControlsServer:
             "anchor": self.auth.log.export_anchor(),
         }
 
-    def kill_switch(self, args: dict) -> dict:
-        self.auth.kill(str(args.get("reason", "operator kill switch")))
-        return {"killed": True, "agent_id": self.auth.agent_id}
 
     # -- JSON-RPC ----------------------------------------------------------
 
@@ -274,11 +242,8 @@ class AgentControlsServer:
         handlers = {
             "check_spend": self.check_spend,
             "authorize": self.authorize,
-            "execute_pending": self.execute_pending,
             "reconcile": self.reconcile,
-            "record_decision": self.record_decision,
             "audit_log": self.audit_log,
-            "kill_switch": self.kill_switch,
         }
         if name not in handlers:
             return self._tool_result(msg_id, {"error": f"unknown tool: {name}"}, True)
