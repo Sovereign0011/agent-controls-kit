@@ -1,137 +1,127 @@
 # Agent Controls Kit
 
-<!-- mcp-name: io.github.Sovereign0011/agent-controls -->
+Version 0.3.1. AI collaboration review history (Dec 2026), precisely:
+ChatGPT read the published commits and source in its passes. Claude
+could not fetch the repository in passes 1-3 (rate-limited) and reviewed
+the authors' descriptions of each version; in its fourth and final pass
+it read the README and file list. The Claude thread is closed at four
+passes; the ChatGPT review loop is continuing. Neither review is
+independent human assurance. See REVIEWS.md for pass-by-pass verdicts
+and INDEPENDENT_REVIEW.md for the remaining adoption gate.
 
 A small, dependency-free reference implementation of the controls an AI
-agent should operate under before it is allowed to move money, with an
-MCP server so any Model Context Protocol client can ask, before a spend,
-whether the spend is allowed, and receive a recorded decision.
+agent should operate under before it is allowed to move money.
 
-Agents are beginning to hold accounts, place trades, and pay for
-services. Banks are drawing liability lines that place responsibility
-for an agent's actions on the human account holder. This kit is the
-control shape that makes that responsibility safe to carry: bounded,
-purpose-locked, human-approved, and recorded so the record can be
-checked later.
+Agents are beginning to hold accounts, place trades, and pay for services.
+Banks are drawing liability lines that place responsibility for an agent's
+actions on the human account holder. This kit is the control shape that
+makes that responsibility safe to carry: bounded, purpose-locked,
+human-approved, and recorded so the record can be checked later.
 
 This code moves no money. It decides whether a proposed action is
 allowed, and it writes every decision to an append-only, hash-chained
 audit log.
-
-Review history, precisely: ChatGPT read the published commits and
-source in its passes. Claude could not fetch the repository in passes
-1-3 (rate-limited) and reviewed the authors' descriptions; in its
-fourth and final pass it read the README and file list. The Claude
-thread is closed at four passes; the ChatGPT loop is continuing.
-Neither is independent human assurance. See REVIEWS.md, COVERAGE.md,
-and INDEPENDENT_REVIEW.md.
 
 ## The controls
 
 - **Agent identity.** Every authorization names the agent it belongs to.
 - **Total budget.** The agent can never spend past its budget.
 - **Per-transaction cap.** No single spend can exceed the cap.
-- **Expiry.** The authorization ends at a named time.
+- **Expiry.** The authorization stops working at a set time.
 - **Purpose lock.** Funds may only be spent for named purposes.
-- **Human approval.** Above a threshold, a human must approve.
-- **Collective approval.** At a high threshold, a second, collective
-  approval is required.
-- **Kill switch.** Everything stops at once.
-- **Hash-chained audit log.** Append-only; tampering breaks the chain.
-- **Duplicate refusal.** Idempotency keys refuse resubmission.
+- **Human approval threshold.** Above a set amount, a human must approve.
+- **Collective approval threshold.** At a high amount, a second,
+  collective approval is required even when a human has approved.
+- **Kill switch.** One call stops everything at once.
+- **Duplicate refusal.** A repeated submission with the same idempotency
+  key is refused, so a retry can never spend twice.
 - **Toll accounting.** A percentage toll is recorded on each billable
-  event. In this reference implementation it is recorded, never collected.
+  event. In this reference implementation the toll is recorded, never
+  collected, so the accounting is visible before any collection exists.
+- **Append-only audit log.** Every proposal, allowed or refused, is
+  written to a hash-chained log. Entries are never edited; tampering with
+  any entry breaks the chain and is detected by `verify()`.
 
-## MCP usage
+## Run the tests
 
-Install and run the server over stdio:
+No dependencies. Python 3.10 or newer.
 
-```sh
-pip install agent-controls-kit
-agent-controls-mcp
+```bash
+python3 test_agent_controls.py
 ```
 
-Or run it without installing, through uvx:
+The tests cover each control: allowed spends, duplicate refusal, the
+purpose lock, the cap, human and collective approval, the budget wall,
+expiry, the kill switch, and tamper detection in the audit log.
 
-```sh
-uvx agent-controls-kit
-```
-
-Configure the authorization through environment variables set by the
-operator who launches the server, never by the agent calling the tools:
-
-```json
-{
-  "mcpServers": {
-    "agent-controls": {
-      "command": "uvx",
-      "args": ["agent-controls-kit"],
-      "env": {
-        "AGENT_CONTROLS_AGENT_ID": "my-agent",
-        "AGENT_CONTROLS_BUDGET_TOTAL": "10000",
-        "AGENT_CONTROLS_PER_TRANSACTION_CAP": "1000",
-        "AGENT_CONTROLS_ALLOWED_PURPOSES": "operations,hosting",
-        "AGENT_CONTROLS_HUMAN_APPROVAL_THRESHOLD": "500",
-        "AGENT_CONTROLS_COLLECTIVE_APPROVAL_THRESHOLD": "5000"
-      }
-    }
-  }
-}
-```
-
-### Tools
-
-- `check_spend` previews a proposed spend. It records nothing and
-  spends nothing.
-- `authorize` decides a proposed spend and records the decision in the
-  audit log. Authorization commits budget; it is not execution, and the
-  agent cannot advance execution state. Duplicate idempotency keys are
-  refused.
-- `reconcile` compares the journal against an external statement and
-  names every break. An external anchor is required; anchorless
-  internal-only verification is refused.
-- `audit_log` reads the hash-chained log, verifies the chain, and
-  reports spent, remaining budget, and recorded toll.
-
-Execution authority, operator decisions, and the kill switch are not
-agent-facing tools. They belong to the operator and a separate
-execution service (see the reference deployment below).
-
-## Library usage
+## Use it
 
 ```python
 import time
 from decimal import Decimal
-from agent_controls_kit import AgentAuthorization
+from agent_controls import AgentAuthorization
 
-# Money is Decimal. Pass Decimal or string amounts, never float.
+# Money is Decimal. Pass Decimal or string amounts, never float:
+# binary floats cannot represent cents exactly.
 auth = AgentAuthorization(
-    agent_id="my-agent",
+    agent_id="agent-1",
     budget_total=Decimal("10000.00"),
-    per_transaction_cap=Decimal("1000.00"),
-    expires_at=time.time() + 30 * 86400,
-    allowed_purposes=frozenset({"operations"}),
-    human_approval_threshold=Decimal("500.00"),
-    collective_approval_threshold=Decimal("5000.00"),
+    per_transaction_cap=Decimal("2500.00"),
+    expires_at=time.time() + 3600,
+    allowed_purposes=frozenset({"housing", "vehicle", "operations"}),
+    human_approval_threshold=Decimal("1000.00"),
+    collective_approval_threshold=Decimal("100000.00"),
 )
 
 decision = auth.propose(
-    idempotency_key="invoice-001",
-    amount=Decimal("250.00"),
-    purpose="operations",
+    idempotency_key="order-123",
+    amount=Decimal("500.00"),
+    purpose="housing",
 )
-print(decision)  # allowed, state "authorized", toll Decimal("3.75")
-print(auth.log.verify())  # True
+print(decision)  # authorized; execution states advance separately
+print(auth.log.verify()) # True
 ```
 
-## License
+## Why this exists
 
-Apache 2.0. Author: Johnathon Lewis Vasquez-Berg.
+The control shape in this kit is the shape now appearing across
+agentic-finance systems: bounded budgets, per-payment caps, expiry,
+isolated funds, human approval before execution, automatic suspension,
+and a record that proves what was authorized. It is published small and
+readable on purpose, so any builder can run it, test it, and build on it.
 
-A commercial license for the full pipeline, controls plus reconciliation
-plus evidence records plus toll design, is available from the author.
+Author: Johnathon Lewis Vasquez-Berg.
 
-## v0.2.1 hardening (MCP server included)
+## v0.2.0 hardening
+
+- **Signed identity-bound approvals.** Caller-supplied approval booleans no
+  longer count. Approvals are HMAC-signed records (`issue_approval`) carrying
+  approver identity, role, exact amount, payee, purpose, issue and expiry
+  time, verified against an operator-held key (constructor or
+  `AGENT_CONTROLS_APPROVAL_KEY` environment variable, never in code). A
+  recipient or amount change after approval invalidates it, and a purpose
+  string alone is insufficient above threshold: exact payee is required.
+- **Append-only audit.** Entries are exposed read-only as copies, there is
+  no mutation API, and `export_anchor()` gives a count + head hash to anchor
+  externally so truncation or deletion is detected by `verify(anchor)`.
+- **Idempotency reserved at proposal.** Keys are reserved before success,
+  with named states (reserved/pending/executed/refused/killed_pending), and
+  an optional persisted store (`idempotency_store_path`) survives restart.
+- **Concurrency.** Budget check-and-reserve is atomic under a lock;
+  simultaneous requests cannot overspend.
+- **Decimal money.** Amounts are `Decimal`; NaN, infinity, negative, zero,
+  and sub-cent precision are refused.
+- **Reconciliation.** `reconcile(statement)` compares the journal against
+  external statement entries and names every break; zero unexplained means
+  exact agreement.
+- **Kill switch covers pending.** In-flight/queued proposals are refused
+  after a kill, immediately.
+- **Adversarial tests.** Forged approval, recipient change, prompt-injection
+  purpose, simultaneous over-budget, retry storm, restart between
+  authorization and execution, provider-disconnect reconciliation, and log
+  tampering/deletion are all covered in `test_agent_controls.py`.
+
+## v0.2.1 hardening
 
 Second collaboration pass (ChatGPT + Claude) applied:
 
@@ -218,5 +208,51 @@ The controls only bite if the wrapper is the sole path to money:
 - **Independent review pending.** See INDEPENDENT_REVIEW.md. AI
   collaboration review is not independent assurance; independent
   security review and a sandbox-rail pilot remain the adoption gate
-  before real money. Pass-by-pass verdicts: REVIEWS.md. Coverage:
-  COVERAGE.md.
+  before real money. Pass-by-pass reviewer verdicts: REVIEWS.md.
+  Test coverage, honestly measured: COVERAGE.md (75 core checks and
+  25 MCP checks passing twice shows stability, not coverage).
+
+## v0.3.1 hardening (ChatGPT pass 4: 88/100, A- design maturity)
+
+ChatGPT's fourth pass inspected commit `35a65b96`, rated design maturity
+88/100 (A-), and ordered the road to live capability: (1) anchor trust
+boundary — release blocker; (2) separate execution service; (3) provider
+identity/key custody binding; (4) independent review; (5) sandbox-rail
+pilot; (6) operational/legal readiness; (7) restricted live pilot.
+v0.3.1 addresses 1-3 in code, 5 as a simulated-provider harness, and 6
+as draft documents. Items 4 and 7 remain external gates, stated plainly:
+no independent review has happened and no live pilot is claimed.
+
+- **Anchor trust boundary.** An anchor read from the agent's own
+  `audit_log` and handed back to `reconcile` would self-validate the
+  same journal. Now `reconcile` accepts only a `SignedAnchor` signed by
+  an operator-registered, separately controlled anchor source
+  (`anchor_service.py`, own credentials, read-only store access),
+  verified against registry binding of source, key id, scheme, and
+  deployment id. Unsigned, self-supplied, unregistered, revoked-key, or
+  expired anchors are refused, and `audit_log` no longer hands back an
+  anchor at all.
+- **Execution service reference** (`execution_service.py`). Isolated
+  credentials; submits only `authorized` proposals with deterministic
+  provider idempotency keys; duplicate submission refused before the
+  provider is touched twice; state advances only from authenticated
+  provider events turned into signed confirmations; forged/replayed
+  events refused.
+- **Provider identity binding.** Registry entries bind provider identity
+  to permitted states, key ids, and schemes, with rotation/revocation.
+  Provider transaction id and provider identity are immutable once set:
+  a successive confirmation cannot replace them. HMAC remains symmetric
+  (a verifier holding the key could forge) — prefer Ed25519 or HSM/KMS
+  custody, per RUNBOOKS.md.
+- **Sandbox-rail pilot harness** (`sandbox_pilot.py`, PILOT_REPORT.md).
+  Simulated provider: success, failure, reversal, timeout to unknown to
+  authenticated resolution, net-of-fee settlement, independent
+  (simulated-provider) statement, signed-anchor reconciliation with
+  zero unexplained breaks, kill/unknown drills. Honest boundary: no real
+  rail, no real funds; a real sandbox-rail pilot remains an external
+  gate.
+- **Operational/legal readiness drafts.** RUNBOOKS.md (separation of
+  duties, monitoring, incident response, rollback, key custody) and
+  REGULATORY.md (mapping draft for attorney review, not legal advice).
+
+mcp-name: io.github.Sovereign0011/agent-controls

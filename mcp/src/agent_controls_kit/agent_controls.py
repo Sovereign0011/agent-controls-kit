@@ -1,4 +1,4 @@
-"""Agent Controls Kit v0.3.0: dependency-free reference controls for AI
+"""Agent Controls Kit v0.3.1: dependency-free reference controls for AI
 agents that move money.
 
 AI collaboration review, Dec 2026 (see REVIEWS.md for exactly what
@@ -6,7 +6,12 @@ each reviewer read: ChatGPT read published commits/source; Claude
 reviewed authors' descriptions in passes 1-3 after fetch rate-limits,
 then the README/file list in its fourth and final pass; the ChatGPT
 loop is continuing). AI review, not independent human assurance —
-see INDEPENDENT_REVIEW.md. v0.3.0 separates execution-state authority from
+see INDEPENDENT_REVIEW.md. v0.3.1 closes the anchor trust boundary
+(ChatGPT pass-4 release blocker): anchors must be signed records from an
+operator-registered, separately controlled anchor source; an unsigned or
+agent-supplied self-anchor is refused in reconcile. Provider transaction
+ids are immutable once set, and provider registry entries bind identity,
+permitted states, key ids, and schemes. v0.3.0 separates execution-state authority from
 the agent: transitions require a signed provider/execution-service
 confirmation, the agent-facing MCP surface can only propose, check,
 audit, and reconcile-read, unknown-state re-sends are refused, and
@@ -320,10 +325,100 @@ def issue_provider_confirmation_ed25519(seed: bytes, **kw) -> ProviderConfirmati
     kw.setdefault("ttl_seconds", 900); kw.setdefault("now", None); kw.setdefault("fee", "")
     return _new_confirmation(**kw).sign_ed25519(seed)
 
+@dataclass
+class SignedAnchor:
+    """Anchor record signed by a separately controlled anchor source.
+
+    Trust boundary (v0.3.1): an anchor the agent can read from its own
+    audit_log and hand back proves nothing -- the same journal would
+    validate itself. Reconciliation therefore accepts only an anchor
+    signed by an operator-registered anchor identity (see
+    anchor_service.py, which runs outside the agent surface with its own
+    credentials), verified against the registry before count/head are
+    compared. Unsigned, self-supplied, unregistered-source, revoked-key,
+    or expired anchors are refused."""
+    source_id: str; count: int; head_hash: str; issued_at: float
+    expires_at: float; signature: str = ""; key_id: str = "default"
+    scheme: str = "hmac-sha256"; deployment_id: str = ""
+    def body(self): return {k: getattr(self, k) for k in
+        ("source_id","count","head_hash","issued_at","expires_at",
+         "key_id","scheme","deployment_id")}
+    def _msg(self): return json.dumps(self.body(), sort_keys=True,
+                                      separators=(",", ":")).encode()
+    def sign(self, key: bytes):
+        self.signature = hmac.new(key, self._msg(), hashlib.sha256).hexdigest(); return self
+    def sign_ed25519(self, seed: bytes):
+        self.scheme = "ed25519"
+        self.signature = ed25519_sign(seed, self._msg()).hex(); return self
+    def valid(self, key, *, now, public_key=None):
+        if self.scheme not in ("hmac-sha256", "ed25519"):
+            return False, "anchor scheme not allowed"
+        if not _canonical_hex(self.signature, 128 if self.scheme == "ed25519" else 64):
+            return False, "anchor signature non-canonical encoding"
+        if not _canonical_hex(self.head_hash, 64):
+            return False, "anchor head hash non-canonical encoding"
+        if not isinstance(self.count, int) or self.count < 0:
+            return False, "anchor count invalid"
+        if self.issued_at > now + 300: return False, "anchor issued in the future"
+        if self.expires_at <= self.issued_at: return False, "anchor expiry not after issue"
+        if now > self.expires_at: return False, "anchor expired"
+        if self.scheme == "ed25519":
+            if not public_key: return False, "no anchor public key registered"
+            if not ed25519_verify(public_key, self._msg(), bytes.fromhex(self.signature)):
+                return False, "anchor signature invalid (forged or self-supplied)"
+            return True, "ok"
+        if not key: return False, "no anchor verification key configured"
+        expect = hmac.new(key, self._msg(), hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(expect, self.signature):
+            return False, "anchor signature invalid (forged or self-supplied)"
+        return True, "ok"
+
+def _new_anchor(*, source_id, count, head_hash, key_id, ttl_seconds, now,
+                deployment_id):
+    now = time.time() if now is None else now
+    return SignedAnchor(source_id, int(count), head_hash, now,
+                        now + ttl_seconds, key_id=key_id,
+                        deployment_id=deployment_id)
+
+def issue_signed_anchor(key: bytes, *, source_id, count, head_hash,
+                        key_id="default", ttl_seconds=3600, now=None,
+                        deployment_id="") -> SignedAnchor:
+    return _new_anchor(source_id=source_id, count=count, head_hash=head_hash,
+        key_id=key_id, ttl_seconds=ttl_seconds, now=now,
+        deployment_id=deployment_id).sign(key)
+
+def issue_signed_anchor_ed25519(seed: bytes, *, source_id, count, head_hash,
+                                key_id="default", ttl_seconds=3600, now=None,
+                                deployment_id="") -> SignedAnchor:
+    return _new_anchor(source_id=source_id, count=count, head_hash=head_hash,
+        key_id=key_id, ttl_seconds=ttl_seconds, now=now,
+        deployment_id=deployment_id).sign_ed25519(seed)
+
+def signed_anchor_from_dict(data):
+    """Parse an anchor record; anything without a signature is not one."""
+    if isinstance(data, SignedAnchor): return data
+    if not isinstance(data, dict) or not data.get("signature") \
+            or not data.get("source_id"):
+        return None
+    try:
+        return SignedAnchor(
+            source_id=str(data["source_id"]), count=int(data["count"]),
+            head_hash=str(data["head_hash"]),
+            issued_at=float(data["issued_at"]),
+            expires_at=float(data["expires_at"]),
+            signature=str(data["signature"]),
+            key_id=str(data.get("key_id", "default")),
+            scheme=str(data.get("scheme", "hmac-sha256")),
+            deployment_id=str(data.get("deployment_id", "")))
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
 class AuditLog:
     """Append-only: entries exposed as read-only tuple of copies, no
-    mutation API. Anchor the head hash externally (write_anchor on a
-    schedule, verify against it) to prove no truncation."""
+    mutation API. export_anchor() is an UNSIGNED local snapshot for the
+    anchor service to sign; it is never trusted by reconcile on its own
+    (v0.3.1 anchor trust boundary)."""
     def __init__(self, entries=None):
         self._entries = list(entries or []); self._lock = threading.Lock()
         self._last_anchor_at = 0.0
@@ -347,13 +442,21 @@ class AuditLog:
                  "kind": kind, "detail": detail, "prev_hash": prev}
             e["hash"] = _hash_entry(prev, e); self._entries.append(e); return dict(e)
     def verify(self, anchor=None) -> bool:
+        """Chain check. `anchor` here is a local count/head comparison
+        for the operator's own diagnostics only; trust decisions go
+        through AgentAuthorization.verify_signed_anchor / reconcile,
+        which require a registered signed anchor."""
         prev = GENESIS_HASH
         for e in self._entries:
             if e["prev_hash"] != prev: return False
             if _hash_entry(prev, {k:v for k,v in e.items() if k!="hash"}) != e["hash"]: return False
             prev = e["hash"]
-        if anchor and (anchor.get("count") != len(self._entries)
-                       or anchor.get("head_hash") != prev): return False
+        if anchor is not None:
+            count = getattr(anchor, "count", None)
+            head = getattr(anchor, "head_hash", None)
+            if isinstance(anchor, dict):
+                count, head = anchor.get("count"), anchor.get("head_hash")
+            if count != len(self._entries) or head != prev: return False
         return True
 
 @dataclass
@@ -379,6 +482,13 @@ class AgentAuthorization:
     provider_keys: dict | None = None          # key_id -> HMAC bytes (execution service)
     provider_public_keys: dict | None = None   # provider_id -> Ed25519 public key bytes/hex
     revoked_provider_key_ids: frozenset = frozenset()
+    # Anchor trust boundary: source_id -> {"key_ids": [...], "schemes": [...],
+    # "deployment_id": "..."} (legacy: iterable of key ids). Verification
+    # keys are operator-held; the anchor service holds the signing key.
+    anchor_registry: dict | None = None
+    anchor_keys: dict | None = None          # key_id -> HMAC bytes
+    anchor_public_keys: dict | None = None   # source_id -> Ed25519 public key
+    revoked_anchor_key_ids: frozenset = frozenset()
     unknown_resolution_timeout_seconds: float = 86400  # operator resolves unknown within this
     toll_recorded: Decimal = Decimal("0"); toll_collected: Decimal = Decimal("0")
     killed: bool = False
@@ -556,10 +666,33 @@ class AgentAuthorization:
             if c.nonce in self._consumed_confirmation_nonces:
                 return {"allowed": False, "reason": "confirmation replay refused (nonce consumed)"}
             if self.provider_registry is not None:
-                states = self.provider_registry.get(c.provider_id)
+                entry = self.provider_registry.get(c.provider_id)
+                if isinstance(entry, dict):
+                    states = entry.get("states") or []
+                    key_ids = entry.get("key_ids")
+                    schemes = entry.get("schemes")
+                    if key_ids is not None and c.key_id not in key_ids:
+                        return {"allowed": False, "reason":
+                            "provider key id not bound to this provider identity"}
+                    if schemes is not None and c.scheme not in schemes:
+                        return {"allowed": False, "reason":
+                            "provider scheme not bound to this provider identity"}
+                else:
+                    states = entry or []
                 if not states or new_state not in states:
                     return {"allowed": False,
                             "reason": "provider not registered for this state"}
+            # Provider transaction id is immutable once set: a successive
+            # confirmation may advance state, never replace the id.
+            if r.get("provider_id") and \
+                    c.provider_transaction_id != r["provider_id"]:
+                return {"allowed": False, "reason":
+                    "provider transaction id immutable once set "
+                    "(successive confirmation cannot replace it)"}
+            if r.get("provider_identity") and \
+                    c.provider_id != r["provider_identity"]:
+                return {"allowed": False, "reason":
+                    "provider identity immutable once set for this request"}
             if c.key_id in self.revoked_provider_key_ids:
                 return {"allowed": False, "reason": "provider confirmation key revoked"}
             pub = None
@@ -667,6 +800,41 @@ class AgentAuthorization:
             if not ok: return f"{role} {why}"
         return None
 
+    def verify_signed_anchor(self, anchor, *, now=None):
+        """(ok, reason). The anchor must be a signed record from an
+        operator-registered anchor source, verified against registry
+        key/scheme/deployment binding. Unsigned or agent-supplied
+        self-anchors (e.g. audit_log export handed back) are refused."""
+        now = time.time() if now is None else now
+        a = signed_anchor_from_dict(anchor)
+        if a is None:
+            return False, ("unsigned or agent-supplied anchor refused "
+                           "(signed anchor from registered anchor source required)")
+        if self.anchor_registry is None:
+            return False, "no anchor source registry configured (anchor untrusted)"
+        entry = self.anchor_registry.get(a.source_id)
+        if entry is None:
+            return False, "anchor source not registered"
+        if isinstance(entry, dict):
+            key_ids, schemes = entry.get("key_ids"), entry.get("schemes")
+            deployment = entry.get("deployment_id")
+            if key_ids is not None and a.key_id not in key_ids:
+                return False, "anchor key id not bound to this source"
+            if schemes is not None and a.scheme not in schemes:
+                return False, "anchor scheme not bound to this source"
+            if deployment and a.deployment_id != deployment:
+                return False, "anchor deployment identity mismatch"
+        elif a.key_id not in entry:
+            return False, "anchor key id not bound to this source"
+        if a.key_id in self.revoked_anchor_key_ids:
+            return False, "anchor key revoked"
+        pub = None
+        if a.scheme == "ed25519" and self.anchor_public_keys:
+            pub = self.anchor_public_keys.get(a.source_id)
+            if isinstance(pub, str): pub = bytes.fromhex(pub)
+        key = (self.anchor_keys or {}).get(a.key_id)
+        return a.valid(key, now=now, public_key=pub)
+
     def reconcile(self, statement, *, anchor=None, period_start=None,
                   period_end=None, expected_count=None, expected_total=None):
         """Fuller reconciliation. Statement rows: {idempotency_key, amount,
@@ -700,10 +868,14 @@ class AgentAuthorization:
                 if s.get("state") and s["state"] != r["state"]:
                     breaks.append({"key": k, "break": "settlement state mismatch",
                         "journal": r["state"], "statement": s["state"]}); ok = False
-                if s.get("settled_amount") is not None and \
-                        to_money(s["settled_amount"]) != amt:
-                    breaks.append({"key": k, "break": "partial settlement",
-                        "amount": str(amt), "settled": str(s["settled_amount"])}); ok = False
+                if s.get("settled_amount") is not None:
+                    settled = to_money(s["settled_amount"])
+                    fee = to_money(s.get("fee") or r.get("fee") or "0")
+                    # Net-of-fee settlement is exact, not partial.
+                    if settled != amt and settled != amt - fee:
+                        breaks.append({"key": k, "break": "partial settlement",
+                            "amount": str(amt),
+                            "settled": str(s["settled_amount"])}); ok = False
                 if (s.get("provider_id") or r.get("provider_id")) and \
                         s.get("provider_id") != r.get("provider_id"):
                     breaks.append({"key": k, "break": "provider id mismatch",
@@ -729,9 +901,22 @@ class AgentAuthorization:
             if expected_total is not None and total != to_money(expected_total):
                 breaks.append({"key": "*", "break": "completeness: statement total mismatch",
                                "expected": str(expected_total), "seen": str(total)})
-            chain_valid = self.log.verify(anchor)
-            if anchor and not chain_valid:
-                breaks.append({"key": "*", "break": "audit anchor mismatch (truncation/tamper)"})
+            anchor_trusted, anchor_reason = False, "no anchor supplied"
+            chain_valid = self.log.verify()
+            if anchor is not None:
+                anchor_trusted, anchor_reason = self.verify_signed_anchor(anchor)
+                a = signed_anchor_from_dict(anchor)
+                if not anchor_trusted:
+                    breaks.append({"key": "*", "break":
+                        f"anchor trust boundary: {anchor_reason}"})
+                    chain_valid = False
+                elif not self.log.verify(a):
+                    breaks.append({"key": "*", "break":
+                        "audit anchor mismatch (truncation/tamper)"})
+                    chain_valid = False
+            # No self-anchor is handed back: the next anchor must come
+            # from the separately controlled anchor service.
             return {"matched": matched, "breaks": breaks,
                     "unexplained": len(breaks), "chain_valid": chain_valid,
-                    "anchor": self.log.export_anchor()}
+                    "anchor_trusted": anchor_trusted,
+                    "anchor_reason": anchor_reason}

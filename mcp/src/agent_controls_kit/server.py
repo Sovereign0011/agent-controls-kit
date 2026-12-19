@@ -9,8 +9,10 @@ MCP client can call before an agent moves money:
 - authorize: decide and record a proposal. Authorization is not
   execution: an allowed proposal is state "authorized", budget committed.
 - reconcile: compare the journal against external statement rows.
-  An external anchor is required; anchorless internal-only
-  verification is refused on this surface.
+  A SIGNED anchor from an operator-registered, separately controlled
+  anchor source is required (v0.3.1 anchor trust boundary); anchorless
+  and unsigned/agent-supplied self-anchors are refused. audit_log does
+  not hand back an anchor the agent could replay into reconcile.
 - audit_log: read the hash-chained audit log and verify it.
 
 Execution-state authority is NOT on this agent-facing surface: there is
@@ -44,6 +46,10 @@ the server (never by the agent calling the tools):
 - AGENT_CONTROLS_PAYEE_ALLOWLIST (comma-separated)
 - AGENT_CONTROLS_FIRST_TIME_PAYEE_ESCALATION (1/true)
 - AGENT_CONTROLS_CURRENCY / AGENT_CONTROLS_ACCOUNT_ID
+- AGENT_CONTROLS_ANCHOR_REGISTRY (JSON source_id -> {key_ids, schemes,
+  deployment_id}); AGENT_CONTROLS_ANCHOR_KEYS (JSON key_id -> HMAC key);
+  AGENT_CONTROLS_ANCHOR_PUBLIC_KEYS (JSON source_id -> Ed25519 hex);
+  AGENT_CONTROLS_REVOKED_ANCHOR_KEY_IDS (comma-separated)
 """
 
 from __future__ import annotations
@@ -58,7 +64,7 @@ from .agent_controls import AgentAuthorization, Approval
 
 PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
 SERVER_NAME = "agent-controls"
-SERVER_VERSION = "0.3.0"
+SERVER_VERSION = "0.3.1"
 
 APPROVAL_SCHEMA = {
     "type": "array",
@@ -94,7 +100,7 @@ TOOLS = [
          "idempotency_key": {"type": "string"}, **SPEND_PROPS},
          "required": ["idempotency_key", "amount", "purpose"]}},
     {"name": "reconcile",
-     "description": "Reconcile the journal against external statement rows; every break is named, zero unexplained means exact agreement. An external anchor is required.",
+     "description": "Reconcile the journal against external statement rows; every break is named, zero unexplained means exact agreement. A signed anchor from a registered anchor source is required; unsigned self-anchors are refused.",
      "inputSchema": {"type": "object", "properties": {
          "statement": {"type": "array", "items": {"type": "object"}},
          "anchor": {"type": "object"},
@@ -146,6 +152,15 @@ def authorization_from_env(env=None) -> AgentAuthorization:
             if env.get("AGENT_CONTROLS_PAYEE_ALLOWLIST") else None),
         first_time_payee_escalation=env.get(
             "AGENT_CONTROLS_FIRST_TIME_PAYEE_ESCALATION", "").lower() in ("1", "true", "yes"),
+        anchor_registry=_json("AGENT_CONTROLS_ANCHOR_REGISTRY"),
+        anchor_keys=({k: v.encode() for k, v in
+                      (_json("AGENT_CONTROLS_ANCHOR_KEYS") or {}).items()}
+                     or None),
+        anchor_public_keys=_json("AGENT_CONTROLS_ANCHOR_PUBLIC_KEYS"),
+        revoked_anchor_key_ids=frozenset(
+            k.strip() for k in
+            env.get("AGENT_CONTROLS_REVOKED_ANCHOR_KEY_IDS", "").split(",")
+            if k.strip()),
     )
 
 
@@ -185,7 +200,14 @@ class AgentControlsServer:
     def reconcile(self, args: dict) -> dict:
         if not args.get("anchor"):
             return {"allowed": False, "error":
-                    "external anchor required (anchorless reconcile refused)"}
+                    "signed anchor from registered anchor source required "
+                    "(anchorless reconcile refused)"}
+        if not (isinstance(args["anchor"], dict)
+                and args["anchor"].get("signature")
+                and args["anchor"].get("source_id")):
+            return {"allowed": False, "error":
+                    "unsigned or agent-supplied anchor refused (signed "
+                    "anchor from registered anchor source required)"}
         return self.auth.reconcile(
             args["statement"], anchor=args.get("anchor"),
             expected_count=args.get("expected_count"),
@@ -200,9 +222,13 @@ class AgentControlsServer:
             "toll_recorded_total": str(self.auth.toll_recorded),
             "toll_collected_total": str(self.auth.toll_collected),
             "committed": str(self.auth.committed),
-            "chain_valid": self.auth.log.verify(args.get("anchor")),
+            "chain_valid": self.auth.log.verify(),
             "entries": list(self.auth.log.entries),
-            "anchor": self.auth.log.export_anchor(),
+            # No anchor is handed back (v0.3.1): an anchor the agent can
+            # read here and replay into reconcile would self-validate.
+            # Anchors come only from the separate anchor service.
+            "anchor": None,
+            "anchor_source": "separate anchor service (signed record required)",
         }
 
 

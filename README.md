@@ -1,6 +1,6 @@
 # Agent Controls Kit
 
-Version 0.3.0. AI collaboration review history (Dec 2026), precisely:
+Version 0.3.1. AI collaboration review history (Dec 2026), precisely:
 ChatGPT read the published commits and source in its passes. Claude
 could not fetch the repository in passes 1-3 (rate-limited) and reviewed
 the authors' descriptions of each version; in its fourth and final pass
@@ -211,3 +211,46 @@ The controls only bite if the wrapper is the sole path to money:
   before real money. Pass-by-pass reviewer verdicts: REVIEWS.md.
   Test coverage, honestly measured: COVERAGE.md (75 core checks and
   25 MCP checks passing twice shows stability, not coverage).
+
+## v0.3.1 hardening (ChatGPT pass 4: 88/100, A- design maturity)
+
+ChatGPT's fourth pass inspected commit `35a65b96`, rated design maturity
+88/100 (A-), and ordered the road to live capability: (1) anchor trust
+boundary — release blocker; (2) separate execution service; (3) provider
+identity/key custody binding; (4) independent review; (5) sandbox-rail
+pilot; (6) operational/legal readiness; (7) restricted live pilot.
+v0.3.1 addresses 1-3 in code, 5 as a simulated-provider harness, and 6
+as draft documents. Items 4 and 7 remain external gates, stated plainly:
+no independent review has happened and no live pilot is claimed.
+
+- **Anchor trust boundary.** An anchor read from the agent's own
+  `audit_log` and handed back to `reconcile` would self-validate the
+  same journal. Now `reconcile` accepts only a `SignedAnchor` signed by
+  an operator-registered, separately controlled anchor source
+  (`anchor_service.py`, own credentials, read-only store access),
+  verified against registry binding of source, key id, scheme, and
+  deployment id. Unsigned, self-supplied, unregistered, revoked-key, or
+  expired anchors are refused, and `audit_log` no longer hands back an
+  anchor at all.
+- **Execution service reference** (`execution_service.py`). Isolated
+  credentials; submits only `authorized` proposals with deterministic
+  provider idempotency keys; duplicate submission refused before the
+  provider is touched twice; state advances only from authenticated
+  provider events turned into signed confirmations; forged/replayed
+  events refused.
+- **Provider identity binding.** Registry entries bind provider identity
+  to permitted states, key ids, and schemes, with rotation/revocation.
+  Provider transaction id and provider identity are immutable once set:
+  a successive confirmation cannot replace them. HMAC remains symmetric
+  (a verifier holding the key could forge) — prefer Ed25519 or HSM/KMS
+  custody, per RUNBOOKS.md.
+- **Sandbox-rail pilot harness** (`sandbox_pilot.py`, PILOT_REPORT.md).
+  Simulated provider: success, failure, reversal, timeout to unknown to
+  authenticated resolution, net-of-fee settlement, independent
+  (simulated-provider) statement, signed-anchor reconciliation with
+  zero unexplained breaks, kill/unknown drills. Honest boundary: no real
+  rail, no real funds; a real sandbox-rail pilot remains an external
+  gate.
+- **Operational/legal readiness drafts.** RUNBOOKS.md (separation of
+  duties, monitoring, incident response, rollback, key custody) and
+  REGULATORY.md (mapping draft for attorney review, not legal advice).

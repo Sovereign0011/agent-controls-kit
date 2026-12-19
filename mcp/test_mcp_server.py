@@ -52,10 +52,16 @@ def main():
     env["AGENT_CONTROLS_AGENT_ID"] = "mcp-agent"
     env["AGENT_CONTROLS_APPROVAL_KEY"] = "operator-test-key-not-a-secret"
     import tempfile
-    env["AGENT_CONTROLS_STORE_PATH"] = os.path.join(tempfile.mkdtemp(), "store.json")
+    store_path = os.path.join(tempfile.mkdtemp(), "store.json")
+    env["AGENT_CONTROLS_STORE_PATH"] = store_path
+    env["AGENT_CONTROLS_ANCHOR_REGISTRY"] = json.dumps(
+        {"anchor-1": {"key_ids": ["anchor-2026"], "schemes": ["hmac-sha256"],
+                      "deployment_id": "test-1"}})
+    env["AGENT_CONTROLS_ANCHOR_KEYS"] = json.dumps(
+        {"anchor-2026": "anchor-test-key-not-a-secret"})
     sys.path.insert(0, SRC)
     from dataclasses import asdict
-    from agent_controls_kit.agent_controls import issue_approval
+    from agent_controls_kit.agent_controls import issue_approval, issue_signed_anchor
     def signed(req, amount, payee="vendor"):
         return asdict(issue_approval(b"operator-test-key-not-a-secret",
             approver_id="mai", role="human", amount=amount, payee=payee,
@@ -161,13 +167,30 @@ def main():
               anchorless.get("allowed") is False
               and "anchor" in anchorless.get("error", ""))
         log0 = payload(call_tool(proc, 65, "audit_log", {}))
+        check("audit_log hands back no self-anchor", log0.get("anchor") is None)
+        self_anchor = payload(call_tool(proc, 67, "reconcile", {
+            "anchor": {"count": len(log0["entries"]),
+                       "head_hash": log0["entries"][-1]["hash"]},
+            "statement": []}))
+        check("unsigned self-anchor refused via MCP",
+              self_anchor.get("allowed") is False
+              and "anchor" in self_anchor.get("error", ""))
+        # Signed anchor from the separate anchor-service identity: the
+        # test reads the durable store read-only, as anchor_service.py
+        # would, and signs with a key the agent surface never holds.
+        with open(store_path) as f:
+            audit = json.load(f)["audit"]
+        signed_anchor = asdict(issue_signed_anchor(
+            b"anchor-test-key-not-a-secret", source_id="anchor-1",
+            count=len(audit), head_hash=audit[-1]["hash"],
+            key_id="anchor-2026", deployment_id="test-1"))
         rec = payload(call_tool(proc, 66, "reconcile", {
-            "anchor": log0["anchor"], "statement": [
+            "anchor": signed_anchor, "statement": [
             {"idempotency_key": "invoice-001", "amount": "250",
              "state": "authorized"},
             {"idempotency_key": "invoice-004a", "amount": "750",
              "state": "authorized"}]}))
-        check("reconcile clean via MCP with anchor", rec["unexplained"] == 0
+        check("reconcile clean via MCP with signed anchor", rec["unexplained"] == 0 and rec["anchor_trusted"] is True
               and rec["matched"] == 2)
 
         duplicate = payload(call_tool(proc, 7, "authorize", {

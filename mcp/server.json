@@ -63,12 +63,12 @@
       "transport": {
         "type": "stdio"
       },
-      "version": "0.3.0"
+      "version": "0.3.1"
     }
   ],
   "repository": {
     "source": "github",
     "url": "https://github.com/Sovereign0011/agent-controls-kit"
   },
-  "version": "0.3.0"
+  "version": "0.3.1"
 }

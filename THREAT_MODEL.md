@@ -70,3 +70,17 @@ failed, and unknown states.
 - **Self-attestation.** No independent review has been performed; see
   INDEPENDENT_REVIEW.md. That review, plus a sandbox-rail pilot, is
   the remaining adoption gate.
+
+## Anchor trust boundary (v0.3.1)
+
+An anchor the agent can read from its own audit log and hand back to
+reconciliation self-validates the same journal; it proves nothing.
+Reconciliation therefore trusts only signed anchor records from an
+operator-registered, separately controlled anchor service
+(`anchor_service.py`: own credentials, read-only store access, source +
+key id + scheme + deployment binding, rotation/revocation). Unsigned or
+agent-supplied anchors are refused, and the agent-facing `audit_log`
+tool returns no anchor. Residual risk: if the anchor service and the
+journal store are compromised together, anchoring cannot help; that is
+why they are separate deployments with separate credentials, and why
+independent review remains an external gate.

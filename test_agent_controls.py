@@ -1,20 +1,26 @@
-"""Tests v0.3.0 incl adversarial. python3 test_agent_controls.py"""
+"""Tests v0.3.1 incl adversarial. python3 test_agent_controls.py"""
 import multiprocessing as mp, os, tempfile, threading, time
 from decimal import Decimal
 from agent_controls import (AgentAuthorization, Approval, issue_approval,
     issue_approval_ed25519, ed25519_public_key, ProviderConfirmation,
     issue_provider_confirmation, issue_provider_confirmation_ed25519,
-    ed25519_sign)
+    ed25519_sign, issue_signed_anchor, issue_signed_anchor_ed25519)
+from anchor_service import AnchorService
+from execution_service import ExecutionService, sign_provider_event
 
 KEY = b"operator-test-key-not-a-secret"
 PKEY = b"provider-test-key-not-a-secret"
+AKEY = b"anchor-test-key-not-a-secret"
 def make_auth(**o):
     base = dict(agent_id="agent-demo-1", budget_total="10000", per_transaction_cap="2500",
         expires_at=time.time()+3600, allowed_purposes=frozenset({"housing","vehicle","operations"}),
         human_approval_threshold="1000", collective_approval_threshold="100000",
         approval_key=KEY, provider_keys={"default": PKEY},
         provider_registry={"exec-service": ["submitted","accepted","settled",
-            "reversed","failed","unknown_needs_reconciliation"]})
+            "reversed","failed","unknown_needs_reconciliation"]},
+        anchor_registry={"anchor-1": {"key_ids": ["anchor-2026"],
+            "schemes": ["hmac-sha256", "ed25519"], "deployment_id": "test-1"}},
+        anchor_keys={"anchor-2026": AKEY})
     base.update(o); return AgentAuthorization(**base)
 def check(name, cond):
     print(("PASS " if cond else "FAIL ")+name); assert cond, name
@@ -27,6 +33,11 @@ def conf(auth, key, state, amount=None, txn=None, **kw):
         request_id=key, amount=amount or r["amount"], currency=r["currency"],
         account_id=r["account_id"], provider_transaction_id=txn or f"prov-{key}",
         new_state=state, **kw)
+def sanchor(auth, **kw):
+    snap = auth.log.export_anchor()
+    return issue_signed_anchor(AKEY, source_id="anchor-1", count=snap["count"],
+        head_hash=snap["head_hash"], key_id="anchor-2026",
+        deployment_id="test-1", **kw)
 def settle(auth, key, txn=None):
     for s in ("submitted","accepted","settled"):
         assert auth.transition(key, s, confirmation=conf(auth, key, s, txn=txn))["allowed"], (key, s)
@@ -208,7 +219,7 @@ def main():
              "provider_id":"prov-s1","state":"settled"},
             {"idempotency_key":"s2","amount":"200","currency":"USD","account_id":"acct-1",
              "provider_id":"prov-s2","state":"settled"}]
-    rec = a9.reconcile(stmt, anchor=a9.log.export_anchor(), expected_count=2, expected_total="300")
+    rec = a9.reconcile(stmt, anchor=sanchor(a9), expected_count=2, expected_total="300")
     check("reconcile clean zero unexplained", rec["unexplained"] == 0 and rec["matched"] == 2)
     bad_stmt = stmt + [dict(stmt[0]), {"idempotency_key":"s9","amount":"5"}]
     bad_stmt[1] = {**stmt[1], "amount":"199", "currency":"EUR", "state":"reversed",
@@ -221,9 +232,12 @@ def main():
     rec = a9.reconcile([stmt[0]])
     check("provider disconnect named", any("missing on statement" in b["break"]
           for b in rec["breaks"]))
-    rec = a9.reconcile(stmt, anchor={"count": 999, "head_hash": "0"*64})
-    check("anchor enforced in reconcile", not rec["chain_valid"]
-          and any("anchor" in b["break"] for b in rec["breaks"]))
+    rec = a9.reconcile(stmt, anchor=issue_signed_anchor(AKEY,
+        source_id="anchor-1", count=999, head_hash="0"*64,
+        key_id="anchor-2026", deployment_id="test-1"))
+    check("signed anchor enforced in reconcile", not rec["chain_valid"]
+          and rec["anchor_trusted"]
+          and any("anchor mismatch" in b["break"] for b in rec["breaks"]))
 
     # --- v0.3.0: execution authority separated from the agent ---
     a10 = make_auth()
@@ -299,9 +313,127 @@ def main():
                                    purpose="housing", payee="x"); settle(a15, "f1")
     rec = a15.reconcile([{"idempotency_key":"f1","amount":"100","state":"settled",
                           "provider_id":"prov-WRONG","fee":"2.50"}],
-                        anchor=a15.log.export_anchor())
+                        anchor=sanchor(a15))
     kinds = " | ".join(b["break"] for b in rec["breaks"])
     check("provider-id mismatch + statement-only fee named",
           "provider id mismatch" in kinds and "fee mismatch" in kinds)
+
+    # --- v0.3.1: anchor trust boundary + execution service ---
+    a16 = make_auth(); a16.propose(idempotency_key="an1", amount="100",
+                                   purpose="housing", payee="x"); settle(a16, "an1")
+    stmt16 = [{"idempotency_key":"an1","amount":"100","state":"settled",
+               "provider_id":"prov-an1"}]
+    rec = a16.reconcile(stmt16, anchor=a16.log.export_anchor())
+    check("unsigned self-anchor refused (agent audit export)",
+          not rec["anchor_trusted"] and any("anchor trust boundary" in b["break"]
+          for b in rec["breaks"]))
+    rec = a16.reconcile(stmt16, anchor={"count": 1, "head_hash": "0"*64,
+                                        "source_id": "anchor-1",
+                                        "signature": "00"*32})
+    check("forged signed-anchor refused", not rec["anchor_trusted"])
+    unreg_anchor = issue_signed_anchor(AKEY, source_id="mallory",
+        count=a16.log.export_anchor()["count"],
+        head_hash=a16.log.export_anchor()["head_hash"], key_id="anchor-2026",
+        deployment_id="test-1")
+    check("unregistered anchor source refused",
+          not a16.reconcile(stmt16, anchor=unreg_anchor)["anchor_trusted"])
+    wrong_dep = sanchor(a16); wrong_dep.deployment_id = "other"
+    wrong_dep.sign(AKEY)
+    check("anchor deployment identity mismatch refused",
+          not a16.verify_signed_anchor(wrong_dep)[0])
+    a16r = make_auth(revoked_anchor_key_ids=frozenset({"anchor-2026"}))
+    check("revoked anchor key refused",
+          not a16r.verify_signed_anchor(sanchor(a16))[0])
+    check("expired anchor refused",
+          not a16.verify_signed_anchor(sanchor(a16, now=time.time()-7200,
+                                               ttl_seconds=60))[0])
+    # Ed25519 anchor via separate anchor service identity
+    aseed = bytes(range(96, 128))
+    a17 = make_auth(anchor_keys=None,
+                    anchor_public_keys={"anchor-1": ed25519_public_key(aseed)})
+    a17.propose(idempotency_key="an2", amount="100", purpose="housing", payee="x")
+    settle(a17, "an2")
+    svc_anchor = AnchorService(source_id="anchor-1", ed25519_seed=aseed,
+                               key_id="anchor-2026", deployment_id="test-1")
+    rec = a17.reconcile([{"idempotency_key":"an2","amount":"100",
+                          "state":"settled","provider_id":"prov-an2"}],
+                        anchor=svc_anchor.anchor_for_log(a17.log))
+    check("ed25519 signed anchor from anchor service trusted, zero breaks",
+          rec["anchor_trusted"] and rec["unexplained"] == 0)
+    # provider tx id immutable + registry binding (states/key/scheme)
+    a18 = make_auth(provider_registry={"exec-service": {
+            "states": ["submitted","accepted","settled"], "key_ids": ["exec-2026"],
+            "schemes": ["hmac-sha256"]}},
+        provider_keys={"exec-2026": PKEY, "other": PKEY})
+    a18.propose(idempotency_key="im1", amount="100", purpose="housing", payee="x")
+    c1 = issue_provider_confirmation(PKEY, provider_id="exec-service",
+        request_id="im1", amount="100", currency="USD", account_id="",
+        provider_transaction_id="prov-ORIGINAL", new_state="submitted",
+        key_id="exec-2026")
+    check("bound provider confirmation advances",
+          a18.transition("im1", "submitted", confirmation=c1)["allowed"])
+    c2 = issue_provider_confirmation(PKEY, provider_id="exec-service",
+        request_id="im1", amount="100", currency="USD", account_id="",
+        provider_transaction_id="prov-REPLACED", new_state="accepted",
+        key_id="exec-2026")
+    check("successive confirmation replacing provider tx id refused",
+          not a18.transition("im1", "accepted", confirmation=c2)["allowed"]
+          and a18._keys["im1"]["provider_id"] == "prov-ORIGINAL")
+    c3 = issue_provider_confirmation(PKEY, provider_id="exec-service",
+        request_id="im1", amount="100", currency="USD", account_id="",
+        provider_transaction_id="prov-ORIGINAL", new_state="accepted",
+        key_id="other")
+    check("provider key id not bound to identity refused",
+          not a18.transition("im1", "accepted", confirmation=c3)["allowed"])
+    c4 = issue_provider_confirmation(PKEY, provider_id="exec-service",
+        request_id="im1", amount="100", currency="USD", account_id="",
+        provider_transaction_id="prov-ORIGINAL", new_state="failed",
+        key_id="exec-2026")
+    check("provider not permitted for state refused",
+          not a18.transition("im1", "failed", confirmation=c4)["allowed"])
+    # execution service reference: isolated submit + authenticated events
+    class FakeProvider:
+        def __init__(self): self.calls = 0
+        def submit(self, idem, *, request_id, amount, currency, account_id, payee):
+            self.calls += 1
+            return sign_provider_event({"provider_id": "exec-service",
+                "request_id": request_id,
+                "provider_transaction_id": f"prov-{request_id}",
+                "new_state": "submitted", "amount": amount,
+                "currency": currency, "account_id": account_id, "fee": ""},
+                key=b"event-test-key-not-a-secret")
+    a19 = make_auth(); a19.propose(idempotency_key="ex1", amount="100",
+                                   purpose="housing", payee="x")
+    a19.propose(idempotency_key="ex2", amount="100", purpose="housing", payee="y")
+    fp = FakeProvider()
+    esvc = ExecutionService(a19, fp, provider_id="exec-service",
+        deployment_id="test-1", confirmation_key=PKEY,
+        provider_event_key=b"event-test-key-not-a-secret")
+    check("execution service submits authorized only",
+          esvc.submit_authorized("ex1")["allowed"] and fp.calls == 1)
+    check("duplicate submission refused, provider not re-touched",
+          not esvc.submit_authorized("ex1")["allowed"] and fp.calls == 1)
+    check("non-authorized submission refused",
+          not esvc.submit_authorized("nope")["allowed"] and fp.calls == 1)
+    forged_event = sign_provider_event({"provider_id": "exec-service",
+        "request_id": "ex1", "provider_transaction_id": "prov-ex1",
+        "new_state": "settled", "amount": "100", "currency": "USD",
+        "account_id": "", "fee": ""}, key=b"attacker")
+    check("forged provider event refused",
+          not esvc.handle_provider_event(forged_event)["allowed"]
+          and a19._keys["ex1"]["state"] == "submitted")
+    good_event = sign_provider_event({"provider_id": "exec-service",
+        "request_id": "ex1", "provider_transaction_id": "prov-ex1",
+        "new_state": "accepted", "amount": "100", "currency": "USD",
+        "account_id": "", "fee": ""}, key=b"event-test-key-not-a-secret")
+    check("authenticated provider event advances",
+          esvc.handle_provider_event(good_event)["allowed"])
+    check("replayed provider event refused",
+          not esvc.handle_provider_event(good_event)["allowed"])
+    # sandbox pilot harness end to end
+    from sandbox_pilot import run_pilot
+    pilot = run_pilot()
+    check("sandbox pilot harness passes (simulated provider)",
+          all(ok for _, ok, _ in pilot) and len(pilot) >= 20)
     print("ALL TESTS PASSED")
 if __name__ == "__main__": main()

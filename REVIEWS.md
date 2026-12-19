@@ -132,10 +132,23 @@ The Claude thread is closed at four passes, per the author's
 direction. Its blockers stand as the adoption gate in
 INDEPENDENT_REVIEW.md; they are not waived by closing the thread.
 
-- **ChatGPT:** the loop continues beyond four passes, at the author's
-  direction, fixing what each pass names, until the rating reaches
-  complete live capability. Verdicts from later passes will be added
-  here as they land. Until then, the last ChatGPT verdict on record
-  is pass 3: isolated integration testing with simulated provider
-  events; the pass-3 blocker was addressed in v0.3.0 and awaits its
-  next reading.
+- **ChatGPT pass 4:** inspected commit `35a65b96`; rating 88/100,
+  A- design maturity. Ordered road to live capability: (1) anchor trust
+  boundary — release blocker (an anchor from the agent's own audit_log
+  self-validates the same journal; anchors must be retrieved/verified
+  from a separately controlled anchor source); (2) separate execution
+  service with isolated credentials, provider idempotency, authenticated
+  events, signed confirmations, and no successive confirmation replacing
+  the provider transaction id; (3) provider identity/key custody binding
+  (permitted states, rotation/revocation, deployment identity, HMAC
+  symmetric caution); (4) independent review; (5) sandbox-rail pilot;
+  (6) operational/legal readiness; (7) restricted live pilot.
+
+  v0.3.1 responds: signed anchors from a registered anchor service only
+  (unsigned/self anchors refused, audit_log hands back no anchor),
+  `execution_service.py` reference, provider registry binding and
+  immutable provider transaction id, `sandbox_pilot.py` simulated-provider
+  harness with PILOT_REPORT.md, RUNBOOKS.md and REGULATORY.md drafts.
+  Independent review (4) and restricted live pilot (7) remain external
+  gates. The ChatGPT loop continues at the author's direction toward
+  complete live capability; no A100 rating is claimed yet.
