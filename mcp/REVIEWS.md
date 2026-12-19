@@ -1,0 +1,141 @@
+# Review history — pass by pass
+
+Published Dec 19, 2026, at the author's direction: the Claude thread
+is finished at four passes and what it produced is published here as
+it stands. The ChatGPT loop is continuing, pass after pass, toward a
+complete live-capability rating (the author's target: A100). No such
+rating is claimed yet.
+
+## What each reviewer actually read
+
+This matters, and earlier wording ("hardened through AI collaboration
+review passes") did not say it plainly enough:
+
+- **ChatGPT** read the published repository: README, source, tests,
+  and license in pass 1, and the exact published commits in later
+  passes (v0.2.0 commit `41451d04`, v0.2.1 commit `a4a20e39`). It
+  inspected test source but did not independently execute the suites.
+- **Claude** could not fetch the repository in passes 1-3; each fetch
+  was rate-limited. Those passes reviewed the authors' descriptions of
+  each version, as claims to check, and verified nothing in the code.
+  In pass 4 it read the README and the file list. Its verdicts are
+  design and documentation review, not code verification.
+- Neither reviewer is independent human assurance. Everything here is
+  still self-attested by the authors until the independent review in
+  INDEPENDENT_REVIEW.md happens.
+
+## Pass 1 — v0.1.0 (initial publication)
+
+- **ChatGPT:** promising foundation, relevant to agentic finance, an
+  integration candidate — not production. Critical findings: approval
+  was a caller-supplied boolean with no signed identity; the audit log
+  was a mutable list (tamper-evident, not tamper-resistant); duplicate
+  keys were recorded only after success; concurrent requests could
+  overspend; float money admitted NaN and precision traps; `verify()`
+  was not reconciliation against an external statement.
+- **Claude** (description only): enforcement is advisory unless the
+  wrapper is the sole path to money and credentials; a purpose string
+  is the hardest control to make real (payee and amount must bind);
+  approval fatigue turns humans into rubber stamps unless they see
+  ground-truth payee/amount; idempotency must survive retries,
+  restarts, and partial rail failures; the kill switch must cover
+  in-flight work; the hash log needs an externally anchored head; the
+  toll must never drift into moving funds.
+
+Applied in v0.2.0: signed identity-bound approvals, read-only audit
+with exportable anchor, idempotency reserved at proposal, atomic
+budget lock, Decimal money, statement reconciliation with named
+breaks, kill switch over pending, purpose bound to exact payee and
+amount, adversarial tests.
+
+## Pass 2 — v0.2.0
+
+- **ChatGPT** (read commit `41451d04`): substantial improvement;
+  provisionally moved the kit from integration candidate to
+  controlled-production *evaluation* — not live money. Blockers, in
+  order: restart recovery dropped pending reservations from the
+  budget; authorization was counted as execution (no
+  submitted/accepted/settled separation); signed approvals did not
+  bind agent, unique request, scope, or fingerprint, so replay was
+  possible; the MCP schema still advertised boolean approvals and was
+  not aligned with the core; kill-switch state and audit history did
+  not survive restart.
+- **Claude** (description only): the fixes are the right responses and
+  the concurrency/retry evidence is what a risk team likes, but the
+  choke point was asserted, not shown; HMAC is symmetric, so the
+  verifier can forge (asymmetric signatures, rotation, revocation,
+  replay protection wanted); below-threshold spends still passed on
+  purpose string alone (cumulative-per-payee and velocity limits
+  wanted); the approver becomes the weak point (allowlists,
+  first-time-payee escalation); crash semantics need an explicit
+  unknown-needs-reconciliation state; anchors must actually be
+  exported and checked on a schedule; test counts show stability, not
+  coverage.
+
+Applied in v0.2.1: durable store restoring pending/kill/nonces/audit,
+distinct execution states with unknown-needs-reconciliation, approval
+provenance binding with one-time nonces, Ed25519 option beside HMAC
+rotation/revocation, splitting and velocity guards, allowlists and
+first-time escalation, enforced anchors, fuller reconciliation,
+cross-process file locking, MCP parity, THREAT_MODEL.md, SECURITY.md.
+
+## Pass 3 — v0.2.1
+
+- **ChatGPT** (read commit `a4a20e39`): substantially improved;
+  advance to isolated integration testing with simulated provider
+  events, not controlled production with real funds. Single blocker:
+  execution-state authority was not separated from the agent-facing
+  MCP interface — the `execute_pending` tool let a caller supply a
+  key and a new state such as `settled`, with no provider signature
+  or authenticated execution-service identity, so an agent could
+  falsely certify its own financial outcome. Secondary: anchoring
+  optional in MCP reconciliation; provider-id and fee comparison
+  incomplete.
+- **Claude** (description only): single expected risk-team blocker is
+  the lack of independent assurance — controls, tests, and threat
+  model all self-attested. Wanted an independent security review of
+  the enforcement path with published findings and re-testing, and a
+  sandbox-rail pilot reported by non-authors. Flagged the pure-Python
+  Ed25519 for particular scrutiny (one RFC 8032 vector is not enough;
+  why not a vetted library?), plus signature canonical encoding,
+  nonce-consumption atomicity across a crash, unknown-state
+  resolution, and anchoring when the operator is the adversary.
+
+Applied in v0.3.0: `execute_pending`, `record_decision`, and
+`kill_switch` removed from the agent-facing MCP surface (the agent can
+only propose, check, audit, reconcile-read); execution state advances
+only on a signed provider confirmation from an operator-registered
+identity, bound to request, amount, currency, account, provider
+transaction id, and state, with a one-time nonce; anchor required for
+MCP reconciliation; provider-id and statement-fee breaks named;
+unknown-state re-send guard; canonical-encoding strictness;
+INDEPENDENT_REVIEW.md stating the self-attestation boundary.
+
+## Pass 4 — v0.3.0 (Claude final; ChatGPT loop continuing)
+
+- **Claude** (read README and file list): design coherent,
+  documentation candid, and the v0.3.0 separation of execution
+  authority from the agent the most important change. A credible
+  reference design and a good starting point for real review — **not
+  production-ready for real money**. Remaining blockers: independent
+  review (including the pure-Python Ed25519; a vetted library is
+  preferred), a sandbox-rail pilot reported by non-authors over
+  weeks, deployment evidence of credential isolation, and
+  licensing/runbooks. Corrections asked for and applied with this
+  publication: clarify the hardening claim given Claude's read limits
+  (this file, and the README header), fix the README float example to
+  Decimal amounts, and publish a coverage report — 75 core checks and
+  25 MCP checks passing twice shows stability, not coverage
+  (COVERAGE.md).
+
+The Claude thread is closed at four passes, per the author's
+direction. Its blockers stand as the adoption gate in
+INDEPENDENT_REVIEW.md; they are not waived by closing the thread.
+
+- **ChatGPT:** the loop continues beyond four passes, at the author's
+  direction, fixing what each pass names, until the rating reaches
+  complete live capability. Verdicts from later passes will be added
+  here as they land. Until then, the last ChatGPT verdict on record
+  is pass 3: isolated integration testing with simulated provider
+  events; the pass-3 blocker was addressed in v0.3.0 and awaits its
+  next reading.

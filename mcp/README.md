@@ -18,6 +18,14 @@ This code moves no money. It decides whether a proposed action is
 allowed, and it writes every decision to an append-only, hash-chained
 audit log.
 
+Review history, precisely: ChatGPT read the published commits and
+source in its passes. Claude could not fetch the repository in passes
+1-3 (rate-limited) and reviewed the authors' descriptions; in its
+fourth and final pass it read the README and file list. The Claude
+thread is closed at four passes; the ChatGPT loop is continuing.
+Neither is independent human assurance. See REVIEWS.md, COVERAGE.md,
+and INDEPENDENT_REVIEW.md.
+
 ## The controls
 
 - **Agent identity.** Every authorization names the agent it belongs to.
@@ -75,37 +83,44 @@ operator who launches the server, never by the agent calling the tools:
 
 - `check_spend` previews a proposed spend. It records nothing and
   spends nothing.
-- `authorize` decides a proposed spend, records the decision in the
-  audit log, and spends budget if allowed. Duplicate idempotency keys
-  are refused.
-- `record_decision` appends an operator decision to the audit log.
+- `authorize` decides a proposed spend and records the decision in the
+  audit log. Authorization commits budget; it is not execution, and the
+  agent cannot advance execution state. Duplicate idempotency keys are
+  refused.
+- `reconcile` compares the journal against an external statement and
+  names every break. An external anchor is required; anchorless
+  internal-only verification is refused.
 - `audit_log` reads the hash-chained log, verifies the chain, and
   reports spent, remaining budget, and recorded toll.
-- `kill_switch` stops everything at once. All later proposals are
-  refused.
+
+Execution authority, operator decisions, and the kill switch are not
+agent-facing tools. They belong to the operator and a separate
+execution service (see the reference deployment below).
 
 ## Library usage
 
 ```python
 import time
+from decimal import Decimal
 from agent_controls_kit import AgentAuthorization
 
+# Money is Decimal. Pass Decimal or string amounts, never float.
 auth = AgentAuthorization(
     agent_id="my-agent",
-    budget_total=10_000,
-    per_transaction_cap=1_000,
+    budget_total=Decimal("10000.00"),
+    per_transaction_cap=Decimal("1000.00"),
     expires_at=time.time() + 30 * 86400,
     allowed_purposes=frozenset({"operations"}),
-    human_approval_threshold=500,
-    collective_approval_threshold=5_000,
+    human_approval_threshold=Decimal("500.00"),
+    collective_approval_threshold=Decimal("5000.00"),
 )
 
 decision = auth.propose(
     idempotency_key="invoice-001",
-    amount=250,
+    amount=Decimal("250.00"),
     purpose="operations",
 )
-print(decision)  # {"allowed": True, "reason": "allowed", "toll": 3.75}
+print(decision)  # allowed, state "authorized", toll Decimal("3.75")
 print(auth.log.verify())  # True
 ```
 
@@ -175,7 +190,7 @@ The controls only bite if the wrapper is the sole path to money:
 5. Reconciliation runs continuously against the provider statement with
    alerting on any unexplained break; the kill switch is drilled.
 
-## v0.3.0 hardening (fourth and final collaboration pass)
+## v0.3.0 hardening (fourth Claude pass; ChatGPT loop continuing)
 
 - **Execution authority separated from the agent.** `execute_pending`
   is removed from the agent-facing MCP surface, along with
@@ -203,4 +218,5 @@ The controls only bite if the wrapper is the sole path to money:
 - **Independent review pending.** See INDEPENDENT_REVIEW.md. AI
   collaboration review is not independent assurance; independent
   security review and a sandbox-rail pilot remain the adoption gate
-  before real money.
+  before real money. Pass-by-pass verdicts: REVIEWS.md. Coverage:
+  COVERAGE.md.

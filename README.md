@@ -1,6 +1,13 @@
 # Agent Controls Kit
 
-Version 0.3.0. Hardened through AI collaboration review passes (ChatGPT + Claude, Dec 2026).
+Version 0.3.0. AI collaboration review history (Dec 2026), precisely:
+ChatGPT read the published commits and source in its passes. Claude
+could not fetch the repository in passes 1-3 (rate-limited) and reviewed
+the authors' descriptions of each version; in its fourth and final pass
+it read the README and file list. The Claude thread is closed at four
+passes; the ChatGPT review loop is continuing. Neither review is
+independent human assurance. See REVIEWS.md for pass-by-pass verdicts
+and INDEPENDENT_REVIEW.md for the remaining adoption gate.
 
 A small, dependency-free reference implementation of the controls an AI
 agent should operate under before it is allowed to move money.
@@ -51,21 +58,24 @@ expiry, the kill switch, and tamper detection in the audit log.
 
 ```python
 import time
+from decimal import Decimal
 from agent_controls import AgentAuthorization
 
+# Money is Decimal. Pass Decimal or string amounts, never float:
+# binary floats cannot represent cents exactly.
 auth = AgentAuthorization(
     agent_id="agent-1",
-    budget_total=10_000.0,
-    per_transaction_cap=2_500.0,
+    budget_total=Decimal("10000.00"),
+    per_transaction_cap=Decimal("2500.00"),
     expires_at=time.time() + 3600,
     allowed_purposes=frozenset({"housing", "vehicle", "operations"}),
-    human_approval_threshold=1_000.0,
-    collective_approval_threshold=100_000.0,
+    human_approval_threshold=Decimal("1000.00"),
+    collective_approval_threshold=Decimal("100000.00"),
 )
 
 decision = auth.propose(
     idempotency_key="order-123",
-    amount=500.0,
+    amount=Decimal("500.00"),
     purpose="housing",
 )
 print(decision)  # authorized; execution states advance separately
@@ -170,7 +180,7 @@ The controls only bite if the wrapper is the sole path to money:
 5. Reconciliation runs continuously against the provider statement with
    alerting on any unexplained break; the kill switch is drilled.
 
-## v0.3.0 hardening (fourth and final collaboration pass)
+## v0.3.0 hardening (fourth Claude pass; ChatGPT loop continuing)
 
 - **Execution authority separated from the agent.** `execute_pending`
   is removed from the agent-facing MCP surface, along with
@@ -198,4 +208,6 @@ The controls only bite if the wrapper is the sole path to money:
 - **Independent review pending.** See INDEPENDENT_REVIEW.md. AI
   collaboration review is not independent assurance; independent
   security review and a sandbox-rail pilot remain the adoption gate
-  before real money.
+  before real money. Pass-by-pass reviewer verdicts: REVIEWS.md.
+  Test coverage, honestly measured: COVERAGE.md (75 core checks and
+  25 MCP checks passing twice shows stability, not coverage).

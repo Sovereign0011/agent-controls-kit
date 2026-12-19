@@ -1,9 +1,12 @@
 """Agent Controls Kit v0.3.0: dependency-free reference controls for AI
 agents that move money.
 
-Hardened through four AI collaboration review passes (ChatGPT + Claude,
-Dec 2026; AI review, not independent human assurance — see
-INDEPENDENT_REVIEW.md). v0.3.0 separates execution-state authority from
+AI collaboration review, Dec 2026 (see REVIEWS.md for exactly what
+each reviewer read: ChatGPT read published commits/source; Claude
+reviewed authors' descriptions in passes 1-3 after fetch rate-limits,
+then the README/file list in its fourth and final pass; the ChatGPT
+loop is continuing). AI review, not independent human assurance —
+see INDEPENDENT_REVIEW.md. v0.3.0 separates execution-state authority from
 the agent: transitions require a signed provider/execution-service
 confirmation, the agent-facing MCP surface can only propose, check,
 audit, and reconcile-read, unknown-state re-sends are refused, and

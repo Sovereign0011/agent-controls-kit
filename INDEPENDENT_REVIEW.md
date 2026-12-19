@@ -3,11 +3,28 @@
 ## Status: pending. This is the remaining adoption gate.
 
 Everything in this kit is self-attested by its authors: the controls,
-the tests, and the threat model were written by the same hands. Four
-AI collaboration review passes (ChatGPT + Claude, Dec 2026) pressured
-the design and every code-addressable point was applied, but AI review
-is not independent human assurance, and no independent security review
-has been performed. Passing checks show stability, not correctness or
+the tests, and the threat model were written by the same hands. AI
+collaboration review passes (ChatGPT + Claude, Dec 2026) pressured the
+design and the code-addressable points were applied, but the claim
+needs its limits stated: ChatGPT read the published commits and source
+in its passes; Claude could not fetch the repository in passes 1-3
+(rate-limited) and reviewed the authors' descriptions, then read the
+README and file list in its fourth and final pass. The Claude thread
+is closed at four passes; the ChatGPT loop is continuing toward a
+complete live-capability rating. See REVIEWS.md.
+
+Claude's final verdict: design coherent, documentation candid, the
+v0.3.0 separation of execution authority from the agent the most
+important change, a credible reference design and a good starting
+point for real review — not production-ready for real money. Its
+remaining blockers: independent review (including the pure-Python
+Ed25519; a vetted library is preferred), a sandbox-rail pilot reported
+by non-authors over weeks, deployment evidence of credential
+isolation, and licensing/runbooks.
+
+AI review is not independent human assurance, and no independent
+security review has been performed. Passing checks (75 core + 25 MCP,
+twice) show stability, not coverage (see COVERAGE.md), correctness, or
 safety. Do not deploy this to authorize real money on the strength of
 this repository alone.
 
