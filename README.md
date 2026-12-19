@@ -1,6 +1,6 @@
 # Agent Controls Kit
 
-Version 0.3.0. Hardened from independent AI collaboration review (ChatGPT + Claude, Dec 2026).
+Version 0.3.0. Hardened through AI collaboration review passes (ChatGPT + Claude, Dec 2026).
 
 A small, dependency-free reference implementation of the controls an AI
 agent should operate under before it is allowed to move money.
