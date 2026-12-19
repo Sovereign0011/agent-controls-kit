@@ -152,3 +152,18 @@ INDEPENDENT_REVIEW.md; they are not waived by closing the thread.
   Independent review (4) and restricted live pilot (7) remain external
   gates. The ChatGPT loop continues at the author's direction toward
   complete live capability; no A100 rating is claimed yet.
+
+## ChatGPT pass 5 — provisional 90/100 (A-)
+
+Reviewed commit `0c1e3885`. Provisional rating 90/100, A-, up from
+88/100 in pass 4. Three code findings, closed in v0.3.2-v0.3.4:
+(1) core `reconcile()` could return clean without an anchor when
+called directly — now fails closed on every path, with direct-core
+tests; (2) anchor service lacked durable append-only anchor history
+and monotonic rollback enforcement — added, with asymmetric signing
+default; (3) execution idempotency was not crash-safe — durable
+pre-submission reservation, persisted event nonces, `issued_at`
+freshness, recovery by idempotency key, crash-boundary tests.
+The loop continues toward a complete live-capability rating; 90/100
+is ChatGPT's provisional engineering assessment, not a certification,
+and no A100/live rating is claimed.

@@ -17,7 +17,7 @@ remain external gates (INDEPENDENT_REVIEW.md).
 Run: python3 sandbox_pilot.py   (writes PILOT_REPORT.md)
 """
 from __future__ import annotations
-import os, time
+import os, tempfile, time
 from decimal import Decimal
 try:
     from agent_controls import AgentAuthorization, ed25519_public_key
@@ -184,6 +184,119 @@ def run_pilot():
     return results
 
 
+def run_pilot_days(days=30):
+    """Multi-day simulated pilot: one journal, `days` simulated days of
+    the five scenarios, continuous reconciliation each day against the
+    simulated provider statement + a signed anchor appended to a durable
+    monotonic anchor history. Returns per-day evidence rows. Simulated
+    boundary unchanged: no real rail, no real funds, statement from the
+    simulated provider's own ledger; non-author reporting is external."""
+    auth = AgentAuthorization(
+        agent_id="pilot-agent", budget_total="1000000",
+        per_transaction_cap="2500", expires_at=time.time() + 86400 * 40,
+        allowed_purposes=frozenset({"operations"}),
+        human_approval_threshold="100000",
+        collective_approval_threshold="1000000",
+        approval_key=APPROVAL_KEY,
+        provider_registry={"exec-service": {
+            "states": ["submitted", "accepted", "settled", "reversed",
+                       "failed", "unknown_needs_reconciliation"],
+            "key_ids": ["exec-2026"], "schemes": ["hmac-sha256"]}},
+        provider_keys={"exec-2026": CONFIRM_KEY},
+        anchor_registry={"anchor-1": {"key_ids": ["anchor-2026"],
+                                      "schemes": ["ed25519"],
+                                      "deployment_id": "pilot-30d"}},
+        anchor_public_keys={"anchor-1": ed25519_public_key(ANCHOR_SEED)})
+    outcomes, amounts = {}, {}
+    scenarios = ["success", "failure", "reversal", "timeout", "net_of_fee"]
+    for day in range(1, days + 1):
+        for j, sc in enumerate(scenarios):
+            key = f"d{day:02d}-{sc}"
+            outcomes[key] = sc
+            amounts[key] = str(50 + day * 7 + j * 13)
+    provider = SimulatedProvider(outcomes)
+    svc = ExecutionService(auth, provider, provider_id="exec-service",
+                           deployment_id="pilot-30d",
+                           confirmation_key=CONFIRM_KEY,
+                           confirmation_key_id="exec-2026",
+                           provider_event_key=EVENT_KEY)
+    history_path = os.path.join(tempfile.mkdtemp(), "anchor-history.jsonl")
+    anchor_svc = AnchorService(source_id="anchor-1",
+                               ed25519_seed=ANCHOR_SEED,
+                               key_id="anchor-2026",
+                               deployment_id="pilot-30d",
+                               history_path=history_path)
+    rows = []
+    for day in range(1, days + 1):
+        keys = [f"d{day:02d}-{sc}" for sc in scenarios]
+        for key in keys:
+            assert auth.propose(idempotency_key=key, amount=amounts[key],
+                                purpose="operations",
+                                payee="vendor")["allowed"], key
+            assert svc.submit_authorized(key)["allowed"], key
+        def advance(key, state):
+            return svc.handle_provider_event(provider.advance(
+                key, state, amount=amounts[key]))
+        for key in (keys[0], keys[4]):
+            assert advance(key, "accepted")["allowed"]
+            assert advance(key, "settled")["allowed"]
+        assert advance(keys[1], "failed")["allowed"]
+        advance(keys[2], "accepted"); advance(keys[2], "settled")
+        assert advance(keys[2], "reversed")["allowed"]
+        assert advance(keys[3], "unknown_needs_reconciliation")["allowed"]
+        assert advance(keys[3], "settled")["allowed"]
+        stmt = [r for r in provider.statement() if r["state"] != "failed"]
+        anchor = anchor_svc.anchor_for_log(auth.log)
+        rec = auth.reconcile(stmt, anchor=anchor, expected_count=len(stmt),
+                             expected_total=str(sum(
+                                 Decimal(r["amount"]) for r in stmt)))
+        assert rec["unexplained"] == 0 and rec["anchor_trusted"], (day, rec)
+        rows.append({"day": day, "proposals": len(keys),
+                     "statement_rows": len(stmt), "matched": rec["matched"],
+                     "unexplained_breaks": rec["unexplained"],
+                     "anchor_count": anchor.count})
+    ok, why = anchor_svc.verify_history()
+    assert ok, why
+    return rows
+
+
+def write_evidence_log(days=30):
+    rows = run_pilot_days(days)
+    lines = [
+        "# Sandbox-rail pilot evidence log — simulated provider, 30 days",
+        "",
+        "Dec 19, 2026. Harness: `sandbox_pilot.py --days 30`. **Boundary,",
+        "plainly:** the provider is simulated, the statement comes from the",
+        "simulated provider's own ledger object, days are simulated in one",
+        "run, and no real money moved. This is dated multi-run evidence of",
+        "the control shape and reconciliation discipline, not a real-rail",
+        "pilot. A real sandbox-rail pilot reported by non-authors over",
+        "weeks remains an external gate (INDEPENDENT_REVIEW.md).",
+        "",
+        "Each simulated day: 5 proposals (success, failure, reversal,",
+        "timeout -> unknown -> authenticated resolution, net-of-fee),",
+        "execution-service submission, authenticated provider events,",
+        "continuous reconciliation against the cumulative statement with a",
+        "signed Ed25519 anchor appended to a durable monotonic anchor",
+        "history (rollback would be refused).",
+        "",
+        "| Simulated day | Proposals | Statement rows | Matched | "
+        "Unexplained breaks | Anchor count |",
+        "|---|---|---|---|---|---|",
+    ]
+    lines += [f"| {r['day']} | {r['proposals']} | {r['statement_rows']} | "
+              f"{r['matched']} | {r['unexplained_breaks']} | "
+              f"{r['anchor_count']} |" for r in rows]
+    lines += ["", f"Total: {sum(r['proposals'] for r in rows)} proposals over "
+              f"{len(rows)} simulated days, "
+              f"{sum(r['unexplained_breaks'] for r in rows)} unexplained "
+              "breaks, anchor history monotonic and chain-intact.", ""]
+    here = os.path.dirname(os.path.abspath(__file__))
+    with open(os.path.join(here, "PILOT_EVIDENCE_LOG.md"), "w") as f:
+        f.write("\n".join(lines))
+    return rows
+
+
 def main():
     results = run_pilot()
     lines = [
@@ -224,4 +337,12 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    import sys
+    if "--days" in sys.argv:
+        n = int(sys.argv[sys.argv.index("--days") + 1])
+        rows = write_evidence_log(n)
+        print(f"{len(rows)} simulated days, "
+              f"{sum(r['unexplained_breaks'] for r in rows)} unexplained "
+              "breaks; PILOT_EVIDENCE_LOG.md written")
+    else:
+        main()

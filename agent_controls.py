@@ -1,4 +1,4 @@
-"""Agent Controls Kit v0.3.1: dependency-free reference controls for AI
+"""Agent Controls Kit v0.3.4: dependency-free reference controls for AI
 agents that move money.
 
 AI collaboration review, Dec 2026 (see REVIEWS.md for exactly what
@@ -73,10 +73,22 @@ def transaction_fingerprint(*, agent_id, request_id, amount, payee, purpose,
     return hashlib.sha256(json.dumps(body, sort_keys=True,
                                      separators=(",", ":")).encode()).hexdigest()
 
-# --- Ed25519 (RFC 8032), pure Python, dependency-free -----------------------
+# --- Ed25519 (RFC 8032) ------------------------------------------------------
 # Approver holds the private seed; the wrapper holds only the public key,
-# so the verifier cannot forge. Slow (pure Python) but correct; production
-# deployments should use a vetted library or HSM/KMS custody.
+# so the verifier cannot forge. Backend selection, in order:
+#   AGENT_CONTROLS_ED25519_BACKEND=vetted  -> require PyNaCl or
+#       cryptography; refuse to sign/verify if neither is installed.
+#   AGENT_CONTROLS_ED25519_BACKEND=pure    -> always the built-in
+#       pure-Python implementation below (dependency-free fallback).
+#   unset / auto (default)                 -> vetted library when one is
+#       installed, otherwise the pure-Python fallback.
+# The pure-Python path is correct against RFC 8032 vectors but slow and
+# unaudited; it is a fallback, not the production recommendation.
+# Production deployments should install a vetted library (pip extra:
+# agent-controls-kit[crypto]) or use HSM/KMS custody. Strict canonical
+# checks (signature length, S < L, canonical subgroup points) run before
+# either backend verifies, so the vetted path never weakens them.
+# ed25519_backend_name() reports which backend is actually in use.
 _ED_Q = 2**255 - 19
 _ED_L = 2**252 + 27742317777372353535851937790883648493
 _ED_D = (-121665 * pow(121666, _ED_Q - 2, _ED_Q)) % _ED_Q
@@ -114,11 +126,11 @@ def _ed_decode_point(s):
     if _ed_encode_point((x, y)) != s: raise ValueError("non-canonical point encoding")
     return (x, y)
 def _ed_hint(m): return int.from_bytes(hashlib.sha512(m).digest(), "little")
-def ed25519_public_key(seed: bytes) -> bytes:
+def _ed25519_public_key_pure(seed: bytes) -> bytes:
     h = hashlib.sha512(seed).digest()
     a = int.from_bytes(h[:32], "little"); a &= (1 << 254) - 8; a |= (1 << 254)
     return _ed_encode_point(_ed_mul(_ED_B, a))
-def ed25519_sign(seed: bytes, msg: bytes) -> bytes:
+def _ed25519_sign_pure(seed: bytes, msg: bytes) -> bytes:
     h = hashlib.sha512(seed).digest()
     a = int.from_bytes(h[:32], "little"); a &= (1 << 254) - 8; a |= (1 << 254)
     pk = _ed_encode_point(_ed_mul(_ED_B, a))
@@ -126,7 +138,7 @@ def ed25519_sign(seed: bytes, msg: bytes) -> bytes:
     R = _ed_encode_point(_ed_mul(_ED_B, r))
     S = (r + _ed_hint(R + pk + msg) * a) % _ED_L
     return R + S.to_bytes(32, "little")
-def ed25519_verify(public_key: bytes, msg: bytes, sig: bytes) -> bool:
+def _ed25519_verify_pure(public_key: bytes, msg: bytes, sig: bytes) -> bool:
     try:
         if len(sig) != 64 or len(public_key) != 32: return False
         R = _ed_decode_point(sig[:32]); A = _ed_decode_point(public_key)
@@ -138,6 +150,102 @@ def ed25519_verify(public_key: bytes, msg: bytes, sig: bytes) -> bool:
         return _ed_mul(_ED_B, S) == _ed_add(R, _ed_mul(A, h))
     except Exception:
         return False
+
+_ED_BACKEND_CACHE = "unset"
+def _vetted_ed25519():
+    """Return (name, public_key_fn, sign_fn, verify_fn) for an installed
+    vetted Ed25519 library, or None. PyNaCl first, then cryptography."""
+    global _ED_BACKEND_CACHE
+    if _ED_BACKEND_CACHE != "unset":
+        return _ED_BACKEND_CACHE
+    found = None
+    try:
+        from nacl.signing import SigningKey, VerifyKey
+        from nacl.exceptions import BadSignatureError
+        def _pk(seed): return bytes(SigningKey(seed).verify_key)
+        def _sign(seed, msg): return SigningKey(seed).sign(msg).signature
+        def _verify(pk, msg, sig):
+            try:
+                VerifyKey(pk).verify(msg, sig); return True
+            except (BadSignatureError, ValueError):
+                return False
+        found = ("pynacl", _pk, _sign, _verify)
+    except ImportError:
+        try:
+            from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+                Ed25519PrivateKey, Ed25519PublicKey)
+            from cryptography.hazmat.primitives import serialization
+            from cryptography.exceptions import InvalidSignature
+            def _pk(seed):
+                return Ed25519PrivateKey.from_private_bytes(seed).public_key(
+                    ).public_bytes(serialization.Encoding.Raw,
+                                   serialization.PublicFormat.Raw)
+            def _sign(seed, msg):
+                return Ed25519PrivateKey.from_private_bytes(seed).sign(msg)
+            def _verify(pk, msg, sig):
+                try:
+                    Ed25519PublicKey.from_public_bytes(pk).verify(sig, msg)
+                    return True
+                except (InvalidSignature, ValueError):
+                    return False
+            found = ("cryptography", _pk, _sign, _verify)
+        except ImportError:
+            found = None
+    _ED_BACKEND_CACHE = found
+    return found
+
+def _ed_backend_pref():
+    return os.environ.get("AGENT_CONTROLS_ED25519_BACKEND", "auto").lower()
+
+def ed25519_backend_name() -> str:
+    """Which Ed25519 backend will actually run: 'pynacl', 'cryptography',
+    'pure-python-fallback', or 'vetted-required-but-unavailable'."""
+    pref = _ed_backend_pref()
+    if pref == "pure":
+        return "pure-python-fallback"
+    vetted = _vetted_ed25519()
+    if vetted:
+        return vetted[0]
+    return ("vetted-required-but-unavailable" if pref == "vetted"
+            else "pure-python-fallback")
+
+def ed25519_public_key(seed: bytes) -> bytes:
+    pref = _ed_backend_pref()
+    vetted = None if pref == "pure" else _vetted_ed25519()
+    if vetted:
+        return vetted[1](seed)
+    if pref == "vetted":
+        raise RuntimeError("AGENT_CONTROLS_ED25519_BACKEND=vetted but "
+                           "neither PyNaCl nor cryptography is installed")
+    return _ed25519_public_key_pure(seed)
+
+def ed25519_sign(seed: bytes, msg: bytes) -> bytes:
+    pref = _ed_backend_pref()
+    vetted = None if pref == "pure" else _vetted_ed25519()
+    if vetted:
+        return vetted[2](seed, msg)
+    if pref == "vetted":
+        raise RuntimeError("AGENT_CONTROLS_ED25519_BACKEND=vetted but "
+                           "neither PyNaCl nor cryptography is installed")
+    return _ed25519_sign_pure(seed, msg)
+
+def ed25519_verify(public_key: bytes, msg: bytes, sig: bytes) -> bool:
+    # Strict canonical checks first, whichever backend verifies.
+    try:
+        if len(sig) != 64 or len(public_key) != 32: return False
+        R = _ed_decode_point(sig[:32]); A = _ed_decode_point(public_key)
+        if int.from_bytes(sig[32:], "little") >= _ED_L: return False
+        if _ed_mul(A, _ED_L) != (0, 1) or _ed_mul(R, _ED_L) != (0, 1):
+            return False
+    except Exception:
+        return False
+    pref = _ed_backend_pref()
+    vetted = None if pref == "pure" else _vetted_ed25519()
+    if vetted:
+        return vetted[3](public_key, msg, sig)
+    if pref == "vetted":
+        return False  # fail closed: vetted required, none installed
+    return _ed25519_verify_pure(public_key, msg, sig)
 
 def _canonical_hex(value, length):
     return (isinstance(value, str) and len(value) == length
@@ -552,8 +660,13 @@ class AgentAuthorization:
                 "toll_recorded": str(self.toll_recorded),
                 "audit": list(self.log._entries)}
         tmp = self.store_path + f".tmp{os.getpid()}"
-        with open(tmp, "w") as f: json.dump(data, f)
+        with open(tmp, "w") as f:
+            json.dump(data, f); f.flush(); os.fsync(f.fileno())
         os.replace(tmp, self.store_path)
+        dfd = os.open(os.path.dirname(os.path.abspath(self.store_path)),
+                      os.O_DIRECTORY)
+        try: os.fsync(dfd)
+        finally: os.close(dfd)
 
     def _mutate(self, fn):
         """Thread lock + file lock + reload + persist: two processes
@@ -903,6 +1016,11 @@ class AgentAuthorization:
                                "expected": str(expected_total), "seen": str(total)})
             anchor_trusted, anchor_reason = False, "no anchor supplied"
             chain_valid = self.log.verify()
+            if anchor is None:
+                breaks.append({"key": "*", "break":
+                    "anchor trust boundary: signed anchor required "
+                    "(anchorless reconcile refused, fail closed)"})
+                chain_valid = False
             if anchor is not None:
                 anchor_trusted, anchor_reason = self.verify_signed_anchor(anchor)
                 a = signed_anchor_from_dict(anchor)

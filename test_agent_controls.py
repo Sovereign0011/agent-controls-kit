@@ -1,11 +1,11 @@
-"""Tests v0.3.1 incl adversarial. python3 test_agent_controls.py"""
+"""Tests v0.3.4 incl adversarial. python3 test_agent_controls.py"""
 import multiprocessing as mp, os, tempfile, threading, time
 from decimal import Decimal
 from agent_controls import (AgentAuthorization, Approval, issue_approval,
     issue_approval_ed25519, ed25519_public_key, ProviderConfirmation,
     issue_provider_confirmation, issue_provider_confirmation_ed25519,
     ed25519_sign, issue_signed_anchor, issue_signed_anchor_ed25519)
-from anchor_service import AnchorService
+from anchor_service import AnchorRollbackRefused, AnchorService
 from execution_service import ExecutionService, sign_provider_event
 
 KEY = b"operator-test-key-not-a-secret"
@@ -430,6 +430,130 @@ def main():
           esvc.handle_provider_event(good_event)["allowed"])
     check("replayed provider event refused",
           not esvc.handle_provider_event(good_event)["allowed"])
+
+    # --- v0.3.2: reconcile fails closed on every path (ChatGPT pass 5) ---
+    a20 = make_auth(); a20.propose(idempotency_key="r1", amount="100",
+                                   purpose="housing", payee="x"); settle(a20, "r1")
+    stmt20 = [{"idempotency_key": "r1", "amount": "100", "currency": "USD",
+               "account_id": "", "provider_id": "prov-r1", "state": "settled"}]
+    rec = a20.reconcile(stmt20)  # direct core call, no anchor
+    check("direct-core anchorless reconcile fails closed (never clean)",
+          rec["unexplained"] >= 1 and not rec["anchor_trusted"]
+          and any("anchorless" in b["break"] for b in rec["breaks"]))
+    rec = a20.reconcile([], anchor=None, expected_count=0, expected_total="0")
+    check("anchorless empty reconcile also fails closed",
+          rec["unexplained"] >= 1 and not rec["anchor_trusted"])
+    rec = a20.reconcile(stmt20, anchor=sanchor(a20))
+    check("signed anchor reconcile still clean", rec["unexplained"] == 0)
+    # --- v0.3.3: durable append-only anchor history, rollback refused ---
+    hpath = os.path.join(tempfile.mkdtemp(), "anchor-history.jsonl")
+    aseed = bytes(range(64, 96))
+    asvc = AnchorService(source_id="anchor-1", ed25519_seed=aseed,
+                         key_id="anchor-2026", deployment_id="test-1",
+                         history_path=hpath)
+    check("anchor asymmetric signing is default scheme",
+          asvc.scheme == "ed25519")
+    a21 = make_auth(); a21.propose(idempotency_key="h1", amount="10",
+                                   purpose="housing", payee="x")
+    anch1 = asvc.anchor_for_log(a21.log)
+    a21.propose(idempotency_key="h2", amount="10", purpose="housing", payee="x")
+    anch2 = asvc.anchor_for_log(a21.log)
+    ok, why = asvc.verify_history()
+    check("anchor history monotonic + chain intact",
+          ok and anch2.count > anch1.count and len(asvc.read_history()) == 2)
+    rec, appended = asvc.append_history(anch2)
+    check("same anchor re-append idempotent",
+          not appended and len(asvc.read_history()) == 2)
+    try:
+        asvc.append_history(anch1); rollback_refused = False
+    except AnchorRollbackRefused:
+        rollback_refused = True
+    check("anchor rollback (lower count) refused", rollback_refused)
+    fork = asvc.sign_snapshot(anch2.count, "f" * 64)
+    try:
+        asvc.append_history(fork); fork_refused = False
+    except AnchorRollbackRefused:
+        fork_refused = True
+    check("anchor fork (same count, different head) refused", fork_refused)
+    lines = open(hpath).read().strip().splitlines()
+    open(hpath, "w").write(lines[1] + "\n")  # delete first record
+    ok, why = asvc.verify_history()
+    check("anchor history deletion detected", not ok)
+    # --- v0.3.4: crash-safe execution idempotency ---
+    class DedupProvider:
+        def __init__(self): self.executions = 0; self._by_idem = {}
+        def submit(self, idem, *, request_id, amount, currency, account_id, payee):
+            if idem in self._by_idem: return self._by_idem[idem]
+            self.executions += 1
+            ev = sign_provider_event({"provider_id": "exec-service",
+                "request_id": request_id,
+                "provider_transaction_id": f"prov-{request_id}",
+                "new_state": "submitted", "amount": amount,
+                "currency": currency, "account_id": account_id, "fee": ""},
+                key=b"event-test-key-not-a-secret")
+            self._by_idem[idem] = ev; return ev
+    spath = os.path.join(tempfile.mkdtemp(), "exec-state.json")
+    store = os.path.join(tempfile.mkdtemp(), "store.json")
+    a22 = make_auth(store_path=store)
+    a22.propose(idempotency_key="c1", amount="100", purpose="housing", payee="x")
+    prov = DedupProvider()
+    es1 = ExecutionService(a22, prov, provider_id="exec-service",
+        confirmation_key=PKEY, provider_event_key=b"event-test-key-not-a-secret",
+        state_path=spath)
+    # Crash boundary 1: reservation durable, provider never touched.
+    def _reserve_only():
+        es1._state["submitted"]["c1"] = {
+            "provider_idempotency_key": es1.provider_idempotency_key("c1"),
+            "status": "reserved", "reserved_at": time.time()}
+    es1._durable(_reserve_only)
+    es2 = ExecutionService(make_auth(store_path=store), prov,
+        provider_id="exec-service", confirmation_key=PKEY,
+        provider_event_key=b"event-test-key-not-a-secret", state_path=spath)
+    check("crash recovery finds durable reservation by idempotency key",
+          es2.recover("c1")["provider_idempotency_key"] == "exec-service:c1")
+    check("recovery submit executes provider exactly once",
+          es2.submit_authorized("c1")["allowed"] and prov.executions == 1)
+    es3 = ExecutionService(make_auth(store_path=store), prov,
+        provider_id="exec-service", confirmation_key=PKEY,
+        provider_event_key=b"event-test-key-not-a-secret", state_path=spath)
+    check("duplicate submission refused after restart, provider untouched",
+          not es3.submit_authorized("c1")["allowed"] and prov.executions == 1)
+    # Crash boundary 2: event journaled, transition not applied.
+    a22b = make_auth(store_path=store)
+    a22b.propose(idempotency_key="c2", amount="100", purpose="housing", payee="y")
+    es4 = ExecutionService(a22b, prov, provider_id="exec-service",
+        confirmation_key=PKEY, provider_event_key=b"event-test-key-not-a-secret",
+        state_path=spath)
+    ev = sign_provider_event({"provider_id": "exec-service", "request_id": "c2",
+        "provider_transaction_id": "prov-c2", "new_state": "submitted",
+        "amount": "100", "currency": "USD", "account_id": "", "fee": ""},
+        key=b"event-test-key-not-a-secret")
+    assert es4._journal_event(ev)  # journaled, then "crash" before apply
+    a22c = make_auth(store_path=store)
+    es5 = ExecutionService(a22c, prov, provider_id="exec-service",
+        confirmation_key=PKEY, provider_event_key=b"event-test-key-not-a-secret",
+        state_path=spath)
+    replayed = es5.replay_pending_events()
+    check("journaled event recovered after crash, applied once",
+          len(replayed) == 1 and replayed[0][1]["allowed"]
+          and a22c._keys["c2"]["state"] == "submitted")
+    check("applied event replay refused after restart (nonce durable)",
+          not es5.handle_provider_event(ev)["allowed"])
+    stale = sign_provider_event({"provider_id": "exec-service",
+        "request_id": "c2", "provider_transaction_id": "prov-c2",
+        "new_state": "accepted", "amount": "100", "currency": "USD",
+        "account_id": "", "fee": "", "issued_at": time.time() - 100000},
+        key=b"event-test-key-not-a-secret")
+    check("stale provider event refused (issued_at freshness)",
+          not es5.handle_provider_event(stale)["allowed"]
+          and a22c._keys["c2"]["state"] == "submitted")
+    future = sign_provider_event({"provider_id": "exec-service",
+        "request_id": "c2", "provider_transaction_id": "prov-c2",
+        "new_state": "accepted", "amount": "100", "currency": "USD",
+        "account_id": "", "fee": "", "issued_at": time.time() + 100000},
+        key=b"event-test-key-not-a-secret")
+    check("future provider event refused (issued_at freshness)",
+          not es5.handle_provider_event(future)["allowed"])
     # sandbox pilot harness end to end
     from sandbox_pilot import run_pilot
     pilot = run_pilot()

@@ -1,6 +1,22 @@
 # Independent review — status and scope
 
-## Status: pending. This is the remaining adoption gate.
+## Status: review-ready package complete; reviewer engagement pending.
+
+The package an independent reviewer needs is built and pinned:
+RELEASE_MANIFEST.json (sha256 of every release file, exact-commit pin),
+`python3 reproduce.py` (one-command reproduction: core/MCP/pilot/
+deployment suites, examples, manifest verification; `--full` adds
+seeded fuzz/property tests and the 30-day pilot evidence run), a
+vetted-library Ed25519 path (PyNaCl/cryptography, pure-Python fallback
+clearly labeled), 30-day simulated pilot evidence
+(PILOT_EVIDENCE_LOG.md), and three-process deployment evidence
+(DEPLOYMENT_EVIDENCE.md).
+
+What remains is the external step itself: engaging a qualified
+non-author reviewer. Scope is the checklist below; expect a focused
+review of this size of codebase to be quoted in engineer-days to a few
+weeks depending on depth, plus re-test of fixes on the exact release
+commit. Until that review exists, this remains the adoption gate.
 
 Everything in this kit is self-attested by its authors: the controls,
 the tests, and the threat model were written by the same hands. AI
@@ -13,7 +29,7 @@ README and file list in its fourth and final pass. The Claude thread
 is closed at four passes; the ChatGPT loop is continuing toward a
 complete live-capability rating. See REVIEWS.md.
 
-Claude's final verdict: design coherent, documentation candid, the
+Claude's final verdict (four passes, closed): design coherent, documentation candid, the
 v0.3.0 separation of execution authority from the agent the most
 important change, a credible reference design and a good starting
 point for real review — not production-ready for real money. Its
@@ -23,9 +39,8 @@ by non-authors over weeks, deployment evidence of credential
 isolation, and licensing/runbooks.
 
 AI review is not independent human assurance, and no independent
-security review has been performed. Passing checks (75 core + 25 MCP,
-twice) show stability, not coverage (see COVERAGE.md), correctness, or
-safety. Do not deploy this to authorize real money on the strength of
+security review has been performed. Passing checks show stability, not coverage (see COVERAGE.md),
+correctness, or safety. Do not deploy this to authorize real money on the strength of
 this repository alone.
 
 ## Scope checklist for an independent auditor
@@ -70,3 +85,29 @@ review repeated on the exact release commit.
    mapping (money transmission, rail rules), liability and support
    terms settled with counsel. The open core is Apache 2.0; the full
    pipeline behind it is licensed separately.
+
+## Blocker status after v0.3.4
+
+Claude's four adoption-gate blockers, and where each stands:
+
+1. **Independent review** — package ready (above); human reviewer
+   engagement is the remaining external step. The pure-Python Ed25519
+   now has a vetted-library path (PyNaCl/cryptography) with the
+   fallback labeled; which backend runs is reported, never assumed.
+2. **Sandbox-rail pilot** — 30 simulated days of dated evidence with
+   continuous reconciliation and zero unexplained breaks
+   (PILOT_EVIDENCE_LOG.md). A real provider sandbox pilot reported by
+   non-authors over weeks remains external.
+3. **Deployment evidence** — three separate processes with separate
+   credentials stood up and inspected (DEPLOYMENT_EVIDENCE.md).
+   Production deployment with HSM/KMS custody remains the operator's.
+4. **Licensing/runbooks** — LICENSING.md and SUPPORT.md published in
+   the repository; RUNBOOKS.md completed with on-call/incident
+   placeholders for the operator to fill. Commercial terms remain
+   subject to attorney review before signing.
+
+ChatGPT pass 5 (provisional 90/100, A-, commit `0c1e3885` reviewed)
+named three code findings — anchorless core reconcile, anchor history
+durability, execution crash-safety — closed in v0.3.2-v0.3.4 with
+tests. The ChatGPT loop continues toward a complete live-capability
+rating; no such rating is claimed yet.

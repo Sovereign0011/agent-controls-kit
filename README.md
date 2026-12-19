@@ -1,6 +1,6 @@
 # Agent Controls Kit
 
-Version 0.3.1. AI collaboration review history (Dec 2026), precisely:
+Version 0.3.4. AI collaboration review history (Dec 2026), precisely:
 ChatGPT read the published commits and source in its passes. Claude
 could not fetch the repository in passes 1-3 (rate-limited) and reviewed
 the authors' descriptions of each version; in its fourth and final pass
@@ -21,6 +21,15 @@ human-approved, and recorded so the record can be checked later.
 This code moves no money. It decides whether a proposed action is
 allowed, and it writes every decision to an append-only, hash-chained
 audit log.
+
+**New here? Start with [QUICKSTART.md](QUICKSTART.md)** — five minutes
+to your first check / authorize / audit, runnable examples in
+`examples/`, install with `pip install ./mcp`. Open core is Apache
+2.0 free; the full pipeline and support are commercial
+([LICENSING.md](LICENSING.md), [SUPPORT.md](SUPPORT.md) — direct
+support/license inquiries on Cash App **$jonVASQUEZberg**, note field
+for license/support; a payment alone does not grant a commercial
+license until a written agreement is signed).
 
 ## The controls
 
@@ -48,6 +57,8 @@ No dependencies. Python 3.10 or newer.
 
 ```bash
 python3 test_agent_controls.py
+python3 mcp/test_mcp_server.py
+python3 reproduce.py
 ```
 
 The tests cover each control: allowed spends, duplicate refusal, the
@@ -254,3 +265,62 @@ no independent review has happened and no live pilot is claimed.
 - **Operational/legal readiness drafts.** RUNBOOKS.md (separation of
   duties, monitoring, incident response, rollback, key custody) and
   REGULATORY.md (mapping draft for attorney review, not legal advice).
+
+## v0.3.2-v0.3.4: adoption-gate blockers + ChatGPT pass 5 (90/100)
+
+ChatGPT's fifth pass reviewed commit `0c1e3885` and provisionally
+rated the kit 90/100 (A-), up from 88, with three code findings. This
+build closes all three, plus the code-addressable parts of Claude's
+final adoption-gate blockers. What remains external is named plainly
+below and in INDEPENDENT_REVIEW.md.
+
+- **v0.3.2 anchor enforcement.** Core `reconcile()` now fails closed on
+  every path: missing, unsigned, unregistered, revoked, expired, or
+  mismatched anchors are named breaks, so a direct core call can never
+  return a clean reconciliation without a signed anchor from a
+  registered, separately controlled anchor source. Direct-core tests
+  included.
+- **v0.3.3 durable anchoring.** The anchor service appends every anchor
+  to a durable, hash-chained, append-only anchor history with monotonic
+  count enforcement: rollback (lower count) and fork (same count,
+  different head) are refused, re-append is idempotent, and deleting
+  or rewriting history breaks verification. Asymmetric Ed25519 signing
+  is the default; the CLI refuses HMAC unless the operator explicitly
+  accepts symmetric custody.
+- **v0.3.4 crash-safe execution.** Submission reservations are durable
+  (file-locked, fsynced) BEFORE the provider is touched; recovery
+  re-submits the same provider idempotency key so the provider
+  executes once. Provider events are journaled durably before the core
+  transition and recovered by replay after a crash; event nonces
+  survive restart; `issued_at` freshness is enforced (stale and
+  future events refused). Crash-boundary tests included.
+- **Vetted Ed25519 path.** `pip install "./mcp[crypto]"` installs
+  PyNaCl; `cryptography` is also supported. Backend selection:
+  `AGENT_CONTROLS_ED25519_BACKEND=vetted|pure|auto` (default auto:
+  vetted when installed, otherwise the built-in pure-Python fallback,
+  clearly labeled). Strict canonical checks run before either backend
+  verifies. `ed25519_backend_name()` reports what is actually running.
+- **Fuzz/property tests** (`test_fuzz_properties.py`, seeded):
+  malformed money never accepted, fingerprint binds every material
+  field, mutated approvals/signatures never validate, budget invariant
+  under random proposal streams, unsigned transitions always refused.
+- **30-day pilot evidence** (PILOT_EVIDENCE_LOG.md): 150 simulated
+  proposals over 30 simulated days, continuous reconciliation, zero
+  unexplained breaks, monotonic anchor history. Simulated boundary
+  stated in the log; non-author reporting remains external.
+- **Deployment evidence** (DEPLOYMENT_EVIDENCE.md,
+  `deployment_check.py`): agent MCP, execution service, and anchor
+  service stood up as three separate processes with separate
+  credentials; the agent process environment was inspected live and
+  holds none of the other services' keys.
+- **Review-ready package.** RELEASE_MANIFEST.json pins sha256 hashes of
+  every release file; `python3 reproduce.py` is the auditor one-command
+  reproduction (suites + manifest verification, `--full` adds fuzz and
+  the 30-day pilot). Engaging an independent reviewer remains the
+  external step (INDEPENDENT_REVIEW.md).
+- **Public usability.** QUICKSTART.md, runnable `examples/`, package
+  install from `./mcp`, LICENSING.md, SUPPORT.md, RELEASE_NOTES.md.
+
+Still external, not claimed: independent human security review, a real
+sandbox-rail pilot reported by non-authors over weeks, HSM/KMS custody,
+and a restricted live pilot. See INDEPENDENT_REVIEW.md.

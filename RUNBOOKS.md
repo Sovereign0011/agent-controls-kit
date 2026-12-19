@@ -1,6 +1,6 @@
 # Operational runbooks — Agent Controls Kit
 
-Draft operational readiness material (v0.3.1). These runbooks describe
+Operational readiness material (v0.3.4). These runbooks describe
 how a deployment is operated; they do not by themselves make a deployment
 production-ready. Independent review and a real sandbox-rail pilot remain
 external gates (INDEPENDENT_REVIEW.md), and a restricted live pilot comes
@@ -78,3 +78,32 @@ then revoking the old; revoke immediately on suspected compromise
   is refused even if its signatures verify.
 - Pure-Python Ed25519 in this reference is correct but slow and
   unaudited; production uses a vetted library or HSM signing.
+
+## Continuous reconciliation schedule
+
+- Anchor service runs on a schedule (hourly is a sane default; anchor
+  TTL must exceed the interval): signs the store head and appends to
+  the durable monotonic anchor history. A rollback or fork refusal is
+  a stop-the-line incident.
+- Reconciliation runs after every anchor and on every provider
+  statement cut, always with the latest signed anchor. Anchorless
+  reconciliation fails closed in the core (v0.3.2); there is no clean
+  result without one.
+- Daily: verify the anchor history chain and monotonic counts
+  (`AnchorService.verify_history`), review unknown-state entries
+  against their resolution deadlines, and confirm zero unexplained
+  breaks. Weekly: kill-switch and unknown-state drills in sandbox,
+  key-rotation/revocation drill, restore-from-store drill.
+
+## On-call and incident contacts (operator fills before launch)
+
+- Primary operator: [name / phone / email]
+- Secondary operator: [name / phone / email]
+- Approver on call: [name / contact]
+- Execution-service owner: [name / contact]
+- Anchor-service owner: [name / contact]
+- Provider support escalation: [provider / ticket path / phone]
+- Counsel (regulatory/liability): [name / contact]
+- Incident channel: [where pages land; who can declare stop-the-line]
+
+A deployment with these placeholders unfilled is not launch-ready.

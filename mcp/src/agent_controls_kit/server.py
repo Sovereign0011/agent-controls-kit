@@ -64,7 +64,7 @@ from .agent_controls import AgentAuthorization, Approval
 
 PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
 SERVER_NAME = "agent-controls"
-SERVER_VERSION = "0.3.1"
+SERVER_VERSION = "0.3.4"
 
 APPROVAL_SCHEMA = {
     "type": "array",
